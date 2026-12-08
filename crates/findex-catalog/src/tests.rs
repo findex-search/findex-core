@@ -1,0 +1,407 @@
+use findex_proto::v1::{
+    Attributes, Batch, Change, EntryKind, EntryRecord, NameEncoding, RawName, VolumeAnnounce,
+    change,
+};
+
+use super::*;
+
+const VOL: u64 = 7;
+
+fn setup() -> Result<(Catalog, DeviceId), CatalogError> {
+    let cat = Catalog::open_in_memory()?;
+    let owner = cat.ensure_user("alex")?;
+    let dev = cat.register_device(owner, "laptop", b"pubkey-1", 1)?;
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    Ok((cat, dev))
+}
+
+fn rec(local: u64, parent: u64, name: &[u8], kind: EntryKind) -> Change {
+    Change {
+        kind: Some(change::Kind::Upsert(EntryRecord {
+            local_id: local,
+            parent_local_id: parent,
+            name: Some(RawName {
+                bytes: name.to_vec(),
+                encoding: NameEncoding::PosixBytes.into(),
+            }),
+            kind: kind.into(),
+            attributes: Some(Attributes {
+                size: Some(1),
+                ..Attributes::default()
+            }),
+        })),
+    }
+}
+
+fn del(local: u64) -> Change {
+    Change {
+        kind: Some(change::Kind::DeleteLocalId(local)),
+    }
+}
+
+fn batch(seq: u64, changes: Vec<Change>) -> Batch {
+    Batch {
+        volume_id: VOL,
+        seq,
+        changes,
+        cursor: format!("c{seq}").into_bytes(),
+        agent_time_ns: 0,
+    }
+}
+
+/// Folder 1 with Files 2 and 3; Folder 4 inside 1 with File 5.
+fn tree() -> Vec<Change> {
+    vec![
+        rec(1, 0, b"docs", EntryKind::Folder),
+        rec(2, 1, b"a.txt", EntryKind::File),
+        rec(3, 1, b"b.txt", EntryKind::File),
+        rec(4, 1, b"sub", EntryKind::Folder),
+        rec(5, 4, b"c.txt", EntryKind::File),
+    ]
+}
+
+#[test]
+fn migrates_to_latest() -> Result<(), CatalogError> {
+    let (cat, _) = setup()?;
+    assert_eq!(cat.schema_version()?, schema::LATEST);
+    Ok(())
+}
+
+#[test]
+fn applies_in_order_and_records_cursor() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    let out = cat.apply_batch(dev, &batch(1, tree()))?;
+    assert_eq!(out, ApplyOutcome::Applied { last_change_seq: 5 });
+    assert_eq!(cat.entry_count(dev)?, 5);
+    assert_eq!(
+        cat.resume(dev)?,
+        [VolumeResume {
+            volume_id: VOL,
+            cursor: b"c1".to_vec(),
+            last_seq: 1
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_batch_is_acked_without_reapplying() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    assert_eq!(
+        cat.apply_batch(dev, &batch(1, vec![del(1)]))?,
+        ApplyOutcome::Duplicate
+    );
+    assert_eq!(cat.entry_count(dev)?, 5);
+    Ok(())
+}
+
+#[test]
+fn sequence_jump_is_a_gap_and_changes_nothing() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    assert_eq!(
+        cat.apply_batch(dev, &batch(3, vec![del(1)]))?,
+        ApplyOutcome::Gap { expected: 2 }
+    );
+    assert_eq!(cat.entry_count(dev)?, 5);
+    assert_eq!(cat.resume(dev)?[0].last_seq, 1);
+    Ok(())
+}
+
+#[test]
+fn rename_and_move_are_upserts() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    // Move c.txt (5) from sub (4) to docs (1) under a new name.
+    cat.apply_batch(
+        dev,
+        &batch(2, vec![rec(5, 1, b"c-renamed.txt", EntryKind::File)]),
+    )?;
+    assert_eq!(cat.entry_count(dev)?, 5);
+    // Deleting sub (4) no longer takes c.txt with it.
+    cat.apply_batch(dev, &batch(3, vec![del(4)]))?;
+    assert_eq!(cat.entry_count(dev)?, 4);
+    Ok(())
+}
+
+#[test]
+fn deleting_a_folder_deletes_its_subtree_and_logs_each_entry() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    let before = cat.last_change_seq()?;
+    cat.apply_batch(dev, &batch(2, vec![del(1)]))?;
+    assert_eq!(cat.entry_count(dev)?, 0);
+    assert_eq!(cat.last_change_seq()? - before, 5);
+    Ok(())
+}
+
+#[test]
+fn deleting_local_id_zero_is_refused() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    assert!(matches!(
+        cat.apply_batch(dev, &batch(1, vec![del(0)])),
+        Err(CatalogError::OutOfRange(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn completed_reconcile_deletes_unseen_entries() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    cat.reconcile_begin(dev, VOL, 9)?;
+    // The rescan only finds docs (1) and a.txt (2).
+    cat.apply_batch(dev, &batch(2, tree().into_iter().take(2).collect()))?;
+    assert_eq!(
+        cat.reconcile_end(dev, VOL, 9, true)?,
+        ReconcileOutcome::Completed { deleted: 3 }
+    );
+    assert_eq!(cat.entry_count(dev)?, 2);
+    Ok(())
+}
+
+#[test]
+fn aborted_or_stale_reconcile_deletes_nothing() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    cat.reconcile_begin(dev, VOL, 9)?;
+    assert_eq!(
+        cat.reconcile_end(dev, VOL, 8, true)?,
+        ReconcileOutcome::StaleEpoch
+    );
+    assert_eq!(
+        cat.reconcile_end(dev, VOL, 9, false)?,
+        ReconcileOutcome::Aborted
+    );
+    assert_eq!(cat.entry_count(dev)?, 5);
+    // After the abort no Reconcile runs, so a late end is stale too.
+    assert_eq!(
+        cat.reconcile_end(dev, VOL, 9, true)?,
+        ReconcileOutcome::StaleEpoch
+    );
+    Ok(())
+}
+
+#[test]
+fn non_utf8_names_round_trip_as_bytes() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    let name: &[u8] = b"caf\xe9-\xff.txt"; // Latin-1 bytes, invalid UTF-8
+    cat.apply_batch(dev, &batch(1, vec![rec(1, 0, name, EntryKind::File)]))?;
+    let stored: Vec<u8> =
+        cat.conn
+            .query_row("SELECT name FROM entries WHERE local_id = 1", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(stored, name);
+    Ok(())
+}
+
+#[test]
+fn unknown_volume_is_an_error() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    let mut b = batch(1, tree());
+    b.volume_id = 99;
+    assert!(matches!(
+        cat.apply_batch(dev, &b),
+        Err(CatalogError::Unknown("volume"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn sessions_rotate_tokens_and_revocation_sticks() -> Result<(), CatalogError> {
+    let (cat, dev) = setup()?;
+    cat.accept_session(dev, b"", b"token-2", b"nonce", 5)?;
+    let d = cat
+        .device_by_key(b"pubkey-1")?
+        .ok_or(CatalogError::Unknown("device"))?;
+    assert_eq!(d.session_token.as_deref(), Some(&b"token-2"[..]));
+    cat.revoke_device(dev)?;
+    assert!(cat.device_by_key(b"pubkey-1")?.is_some_and(|d| d.revoked));
+    assert!(cat.device_by_key(b"other")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn state_survives_reopen() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("findex-catalog-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catalog.db");
+    let dev = {
+        let mut cat = Catalog::open(&path)?;
+        let owner = cat.ensure_user("alex")?;
+        let dev = cat.register_device(owner, "laptop", b"k", 1)?;
+        cat.announce_volume(
+            dev,
+            &VolumeAnnounce {
+                volume_id: VOL,
+                ..VolumeAnnounce::default()
+            },
+        )?;
+        cat.apply_batch(dev, &batch(1, tree()))?;
+        dev
+    };
+    let cat = Catalog::open(&path)?;
+    assert_eq!(cat.resume(dev)?[0].last_seq, 1);
+    assert_eq!(cat.entry_count(dev)?, 5);
+    drop(cat);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn refuses_a_newer_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("findex-catalog-new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catalog.db");
+    rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 99)?;
+    assert!(matches!(
+        Catalog::open(&path),
+        Err(CatalogError::SchemaTooNew { found: 99, .. })
+    ));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn change_log_and_reads_feed_the_search_engine() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    cat.apply_batch(dev, &batch(2, vec![del(4)]))?;
+    let changes = cat.changes_since(0, 100)?;
+    assert_eq!(changes.len(), 7); // 5 upserts, then sub (4) and c.txt (5) deleted
+    assert!(changes[5].deleted && changes[6].deleted);
+    assert_eq!(cat.changes_since(changes[4].seq, 100)?.len(), 2);
+    let mut n = 0;
+    cat.for_each_entry(|_| n += 1)?;
+    assert_eq!(n, 3);
+    let a = cat
+        .entry(dev, 7, 2)?
+        .ok_or(CatalogError::Unknown("entry"))?;
+    assert_eq!((a.parent_local_id, a.name.as_slice()), (1, &b"a.txt"[..]));
+    assert!(cat.entry(dev, 7, 4)?.is_none());
+    assert_eq!(cat.devices()?[0].name, "laptop");
+    Ok(())
+}
+
+#[test]
+fn ntfs_file_ids_above_i64_max_are_stored() -> Result<(), CatalogError> {
+    // Regression: an FRN whose reuse counter has the top bit set exceeds i64::MAX.
+    let (mut cat, dev) = setup()?;
+    let frn: u64 = 0x8001_0000_0000_1234;
+    cat.apply_batch(
+        dev,
+        &batch(1, vec![rec(frn, 0, b"old.log", EntryKind::File)]),
+    )?;
+    cat.apply_batch(
+        dev,
+        &batch(2, vec![rec(frn + 1, frn, b"child", EntryKind::File)]),
+    )?;
+    assert_eq!(cat.entry_count(dev)?, 2);
+    cat.apply_batch(dev, &batch(3, vec![del(frn)]))?;
+    assert_eq!(cat.entry_count(dev)?, 0);
+    Ok(())
+}
+
+#[test]
+fn passwords_tokens_and_one_time_enrollment() -> Result<(), CatalogError> {
+    let (mut cat, _) = setup()?;
+    let id = cat.set_password("sam", "$argon2id$fake")?;
+    assert_eq!(
+        cat.password_of("sam")?,
+        Some((id, "$argon2id$fake".to_owned()))
+    );
+    assert_eq!(cat.password_of("nobody")?, None);
+    cat.add_api_token(id, "cli", b"hash-1", 1)?;
+    assert_eq!(cat.user_by_token(b"hash-1")?, Some(id));
+    assert_eq!(cat.user_by_token(b"hash-2")?, None);
+
+    cat.add_enrollment(id, "phone", b"secret-hash", 100)?;
+    assert_eq!(
+        cat.redeem_enrollment(b"secret-hash", b"key-x", 200)?,
+        EnrollOutcome::Refused
+    ); // expired
+    cat.add_enrollment(id, "phone", b"secret-2", 1_000)?;
+    let EnrollOutcome::Enrolled(dev) = cat.redeem_enrollment(b"secret-2", b"key-x", 500)? else {
+        return Err(CatalogError::Unknown("enrollment"));
+    };
+    assert!(
+        cat.device_by_key(b"key-x")?
+            .is_some_and(|d| d.id == dev && d.owner_id == id)
+    );
+    assert_eq!(
+        cat.redeem_enrollment(b"secret-2", b"key-y", 600)?,
+        EnrollOutcome::Refused
+    ); // used
+    Ok(())
+}
+
+/// Regression: the subtree walk must look children up by parent, not scan the Volume per step
+/// (a scan made each journal delete cost ~0.5 s on a 1.7 M-Entry Catalog).
+#[test]
+fn subtree_delete_uses_the_parent_index() -> Result<(), CatalogError> {
+    let (cat, _) = setup()?;
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {} DELETE FROM entries
+         WHERE device_id = ?1 AND volume_id = ?2 AND local_id IN (SELECT id FROM sub)",
+        crate::apply::SUBTREE
+    );
+    let mut stmt = cat.conn.prepare(&sql)?;
+    let plan: Vec<String> = stmt
+        .query_map(rusqlite::params![1, 1, 7], |r| r.get::<_, String>(3))?
+        .collect::<Result<_, _>>()?;
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("entries_parent") && l.contains("parent_local_id=?")),
+        "plan: {plan:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_first_user_is_admin_and_the_last_admin_stays() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let first = cat.ensure_user("alex")?;
+    let second = cat.ensure_user("sam")?;
+    assert!(cat.is_admin(first)?);
+    assert!(!cat.is_admin(second)?);
+    assert!(!cat.is_admin(999)?, "unknown Users aren't admins");
+    assert!(matches!(
+        cat.set_admin(first, false),
+        Err(CatalogError::LastAdmin)
+    ));
+    assert!(cat.is_admin(first)?, "the refused change was rolled back");
+    cat.set_admin(second, true)?;
+    cat.set_admin(first, false)?;
+    assert!(!cat.is_admin(first)?);
+    Ok(())
+}
+
+#[test]
+fn lost_replies_dont_lock_a_device_out() -> Result<(), CatalogError> {
+    type Tokens = (Option<Vec<u8>>, Option<Vec<u8>>);
+    let (cat, dev) = setup()?;
+    let tokens = |c: &Catalog| -> Result<Tokens, CatalogError> {
+        let d = c
+            .device_by_key(b"pubkey-1")?
+            .ok_or(CatalogError::Unknown("device"))?;
+        Ok((d.session_token, d.prev_session_token))
+    };
+    cat.accept_session(dev, b"", b"t0", b"n", 1)?;
+    // The Agent holds t0; two handshakes whose replies it never received.
+    cat.accept_session(dev, b"t0", b"n1", b"n", 2)?;
+    cat.accept_session(dev, b"t0", b"n2", b"n", 3)?;
+    assert_eq!(
+        tokens(&cat)?,
+        (Some(b"n2".to_vec()), Some(b"t0".to_vec())),
+        "t0 stays the fallback"
+    );
+    Ok(())
+}

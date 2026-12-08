@@ -1,0 +1,354 @@
+// Agent <-> Server sync contract. One Session = one authenticated connection (WSS primary).
+// Every message is wrapped in AgentMessage / ServerMessage, so either side can add message types
+// without breaking older peers: unknown oneof cases are ignored and logged.
+syntax = "proto3";
+
+package findex.v1;
+
+import "findex/v1/common.proto";
+
+// ---------- Envelopes ----------
+
+message AgentMessage {
+  oneof body {
+    Hello hello = 1;
+    VolumeAnnounce volume_announce = 2;
+    Batch batch = 3;
+    ReconcileBegin reconcile_begin = 4;
+    ReconcileEnd reconcile_end = 5;
+    GapNotice gap = 6;
+    TransferData transfer_data = 7;
+    TransferError transfer_error = 8;
+    Ping ping = 9;
+    ThumbnailUpload thumbnail = 10;
+    AgentStatus status = 11;
+    ThumbnailsRevoked thumbnails_revoked = 12;
+    Enroll enroll = 13;
+  }
+  // Logical stream: 0 = control and Batches; a Transfer uses its transfer_id. Implementations
+  // send stream-0 messages before queued Transfer data (priority).
+  uint64 stream = 15;
+}
+
+message ServerMessage {
+  oneof body {
+    HelloReply hello_reply = 1;
+    BatchAck batch_ack = 2;
+    PolicyUpdate policy_update = 3;
+    TransferRequest transfer_request = 4;
+    TransferCancel transfer_cancel = 5;
+    ReconcileRequest reconcile_request = 6;
+    Pong pong = 7;
+    Error error = 8;
+    ServerChallenge challenge = 9;
+    TransferWindow transfer_window = 10;
+    ThumbnailRequest thumbnail_request = 11;
+  }
+  uint64 stream = 15;
+}
+
+// ---------- Session setup ----------
+
+// First message on every Session, sent by the Server. Authentication happens here, at the
+// application layer, so it survives TLS-terminating reverse proxies and tunnels. The Agent checks
+// `server_signature` against the Server identity key it pinned at Enrollment before answering.
+message ServerChallenge {
+  // Random, single use, at least 32 bytes.
+  bytes nonce = 1;
+  // Signature over `nonce` by the Server identity key (Ed25519).
+  bytes server_signature = 2;
+  uint32 protocol_version_min = 3;
+  uint32 protocol_version_max = 4;
+}
+
+// The Agent's answer to ServerChallenge. The Device is identified by `device_public_key`, which
+// must match an enrolled, unrevoked Device Credential; any other self-declared identity is ignored.
+message Hello {
+  uint32 protocol_version = 1;
+  // Agent build, e.g. "0.3.1".
+  string agent_version = 2;
+  string platform = 3;
+  // Random per installation. A second live Session with the same Device Credential but another
+  // nonce means a cloned Device; the Server refuses it and raises an alert.
+  bytes install_nonce = 4;
+  // Agent clock at send time, Unix ns. The Server records the skew and uses its own clock for
+  // "last seen".
+  int64 agent_time_ns = 5;
+  // Ed25519 public key of the Device Credential.
+  bytes device_public_key = 6;
+  // Signature over (ServerChallenge.nonce || install_nonce || session_token) by the Device key.
+  bytes challenge_signature = 7;
+  // The value from the previous HelloReply.next_session_token (empty on first contact after
+  // Enrollment). A clone restored from an old image presents a stale token and is refused.
+  bytes session_token = 8;
+}
+
+message HelloReply {
+  uint32 protocol_version = 1;
+  // Server-authoritative resume state per known Volume. The Agent resumes from these, not from
+  // its own copy; a mismatch it can't resume from is a Gap.
+  repeated VolumeResume volumes = 2;
+  // Narrowing-only rules from the Server.
+  Policy policy = 3;
+  // e.g. "0.4.0". Lets the Agent enforce its own version-skew rule.
+  string server_version = 4;
+  // Rolling token the Agent must store and present in its next Hello.
+  bytes next_session_token = 5;
+}
+
+message VolumeResume {
+  uint64 volume_id = 1;
+  // Last applied Cursor; empty if none.
+  bytes cursor = 2;
+  // Last applied Batch sequence number for this Volume.
+  uint64 last_seq = 3;
+}
+
+// Sent for every Volume the Agent indexes, at Session start and whenever one appears or changes.
+message VolumeAnnounce {
+  // Assigned by the Agent, stable for the life of the Volume on this Device.
+  uint64 volume_id = 1;
+  // FS serial / UUID / subvolume id, used to recognize the Volume again (e.g. after reinstall).
+  bytes fingerprint = 2;
+  string filesystem = 3;
+  // Current Mount Point for display; changing it doesn't touch Entries.
+  RawName mount_point = 4;
+  repeated RawName index_roots = 5;
+  repeated string capabilities = 6;
+  // Informational only, e.g. "shizuku".
+  string access_tier = 7;
+  // False for removable media that may be absent.
+  bool fixed = 8;
+}
+
+// Sent instead of a Hello by a Device that isn't enrolled yet. `secret` comes from the one-time
+// Enrollment code; `hello` is signed with the new Device Credential (proving possession) and
+// carries an empty Session Token. On success the Server registers the Device and answers with a
+// normal HelloReply.
+message Enroll {
+  string secret = 1;
+  Hello hello = 2;
+}
+
+// ---------- Changes ----------
+
+// One Entry as the Agent knows it. Paths are never sent: the Server derives them from parents.
+message EntryRecord {
+  // Stable per Volume across renames and moves.
+  uint64 local_id = 1;
+  // 0 for an Index Root's top Folder.
+  uint64 parent_local_id = 2;
+  RawName name = 3;
+  EntryKind kind = 4;
+  Attributes attributes = 5;
+}
+
+message Change {
+  oneof kind {
+    // Created, modified, renamed or moved within the Volume: the Server replaces the record.
+    // A move between Volumes is a delete on one and an upsert on the other.
+    EntryRecord upsert = 1;
+    // Deleting a Folder deletes everything below it.
+    uint64 delete_local_id = 2;
+  }
+}
+
+message Batch {
+  uint64 volume_id = 1;
+  // Strictly increasing per Volume. The Server applies a Batch only if seq == last_seq + 1;
+  // a repeat is acked again without re-applying, a jump is a Gap.
+  uint64 seq = 2;
+  repeated Change changes = 3;
+  // The Volume's Cursor after these Changes.
+  bytes cursor = 4;
+  int64 agent_time_ns = 5;
+}
+
+message BatchAck {
+  uint64 volume_id = 1;
+  uint64 seq = 2;
+}
+
+// ---------- Reconcile ----------
+
+// Starts a Reconcile of `index_root_local_id` (or the whole Volume when 0). Every Entry of that
+// scope that isn't upserted before the matching ReconcileEnd is deleted by the Server.
+message ReconcileBegin {
+  uint64 volume_id = 1;
+  uint64 epoch = 2;
+  uint64 scope_local_id = 3;
+}
+
+message ReconcileEnd {
+  uint64 volume_id = 1;
+  uint64 epoch = 2;
+  // False if the Scan was aborted: the Server then deletes nothing.
+  bool complete = 3;
+}
+
+// The Server asks for a Reconcile (e.g. after restoring from backup).
+message ReconcileRequest {
+  uint64 volume_id = 1;
+  uint64 scope_local_id = 2;
+}
+
+enum GapReason {
+  GAP_REASON_UNSPECIFIED = 0;
+  GAP_REASON_JOURNAL_WRAPPED = 1;
+  GAP_REASON_JOURNAL_RECREATED = 2;
+  GAP_REASON_QUEUE_OVERFLOW = 3;
+  GAP_REASON_CURSOR_MISMATCH = 4;
+  GAP_REASON_FIRST_SCAN = 5;
+}
+
+message GapNotice {
+  uint64 volume_id = 1;
+  GapReason reason = 2;
+}
+
+// ---------- Policy ----------
+
+// Server-side rules. They can only narrow the Agent's Local Policy; the Agent ignores anything
+// that would widen it.
+message Policy {
+  repeated string extra_exclusions = 1;
+  bool transfers_disabled = 2;
+  bool magic_capture_disabled = 3;
+  // Per-Session caps to protect the Server.
+  uint32 max_changes_per_batch = 4;
+  bool thumbnails_disabled = 5;
+  // Mini Thumbnail size the Server wants (32, 64 or 128 px); the Agent may make smaller ones.
+  uint32 mini_thumbnail_size = 6;
+}
+
+message PolicyUpdate {
+  Policy policy = 1;
+}
+
+// ---------- Transfers ----------
+
+message TransferRequest {
+  uint64 transfer_id = 1;
+  uint64 volume_id = 2;
+  uint64 local_id = 3;
+  uint64 offset = 4;
+  // 0 means to the end.
+  uint64 length = 5;
+  // The Agent refuses if the File changed since indexing (size or mtime differ).
+  optional uint64 expected_size = 6;
+  optional int64 expected_date_modified_ns = 7;
+}
+
+message TransferData {
+  uint64 transfer_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool last = 4;
+}
+
+enum TransferErrorCode {
+  TRANSFER_ERROR_CODE_UNSPECIFIED = 0;
+  TRANSFER_ERROR_CODE_NOT_FOUND = 1;
+  // Local Policy forbids it, or the path escapes an Index Root.
+  TRANSFER_ERROR_CODE_DENIED = 2;
+  TRANSFER_ERROR_CODE_CHANGED = 3;
+  TRANSFER_ERROR_CODE_IO = 4;
+  TRANSFER_ERROR_CODE_BUSY = 5;
+}
+
+message TransferError {
+  uint64 transfer_id = 1;
+  TransferErrorCode code = 2;
+  string message = 3;
+}
+
+// Flow control: grants the Agent permission to send `credit` more bytes for a Transfer. The
+// first grant comes with the TransferRequest semantics: an Agent sends nothing before a window.
+message TransferWindow {
+  uint64 transfer_id = 1;
+  uint64 credit = 2;
+}
+
+message TransferCancel {
+  uint64 transfer_id = 1;
+}
+
+// ---------- Thumbnails (https://findex-search.github.io/thumbnails) ----------
+
+enum AgentMode {
+  AGENT_MODE_UNSPECIFIED = 0;
+  AGENT_MODE_QUIET = 1;
+  AGENT_MODE_ACTIVE = 2;
+}
+
+// Agent -> Server, sent on change. Informational: the Server shows it but can't change the mode.
+message AgentStatus {
+  AgentMode mode = 1;
+  // e.g. "battery_saver", "metered".
+  repeated string constraints = 2;
+}
+
+// Agent -> Server: Local Policy no longer allows thumbnails for this scope (an Index Root, or the
+// whole Volume when 0). The Server deletes the stored Mini Thumbnails and cached Live Thumbnails.
+message ThumbnailsRevoked {
+  uint64 volume_id = 1;
+  uint64 scope_local_id = 2;
+}
+
+enum ThumbnailKind {
+  THUMBNAIL_KIND_UNSPECIFIED = 0;
+  // 32/64/128 px WebP plus ThumbHash, stored by the Server.
+  THUMBNAIL_KIND_MINI = 1;
+  // Requested size, cached briefly by the Server.
+  THUMBNAIL_KIND_LIVE = 2;
+}
+
+// Agent -> Server. For MINI, sent unsolicited in Quiet Mode; for LIVE, answers a ThumbnailRequest.
+message ThumbnailUpload {
+  uint64 volume_id = 1;
+  uint64 local_id = 2;
+  ThumbnailKind kind = 3;
+  // Ties the thumbnail to the File version it was made from.
+  uint64 source_size = 4;
+  int64 source_date_modified_ns = 5;
+  uint32 width = 6;
+  uint32 height = 7;
+  // At most 16 KiB for MINI and 512 KiB for LIVE; larger uploads are rejected.
+  bytes image = 8;
+  // "image/webp" (MINI, LIVE) or "image/avif" (LIVE only).
+  string media_type = 12;
+  // ThumbHash bytes (MINI only).
+  bytes thumbhash = 9;
+  // Set for LIVE: the request being answered.
+  uint64 request_id = 10;
+  // True when the Agent can't make one (unsupported, denied, changed); image is then empty.
+  bool unavailable = 11;
+}
+
+// Server -> Agent: make a thumbnail. LIVE answers a Client; MINI re-requests a Mini Thumbnail
+// the Server evicted, lost in a restore, or wants at another size.
+message ThumbnailRequest {
+  uint64 request_id = 1;
+  uint64 volume_id = 2;
+  uint64 local_id = 3;
+  // Longest side in pixels, at most 1024 and at most the Local Policy's limit.
+  uint32 max_size = 4;
+  ThumbnailKind kind = 5;
+}
+
+// ---------- Misc ----------
+
+message Ping {
+  int64 agent_time_ns = 1;
+}
+
+message Pong {
+  int64 server_time_ns = 1;
+}
+
+message Error {
+  uint32 code = 1;
+  string message = 2;
+  // True if the Session is about to be closed.
+  bool fatal = 3;
+}

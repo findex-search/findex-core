@@ -1,0 +1,322 @@
+//! The Search Engine: an in-RAM index of all Entries, loaded from the Catalog at start and kept
+//! current by replaying the Change Log (see <https://findex-search.github.io/architecture>).
+//!
+//! v1 answers Queries with a parallel scan over distinct lowercase Names plus a top-k selection,
+//! which the benchmarks measured at a ~27 ms median for 5.6 M real names on NAS-class hardware.
+//! The trigram index and query planner from `findex-bench` plug in behind [`Engine::search`] next.
+
+mod names;
+
+use std::collections::HashMap;
+
+use findex_catalog::{Catalog, CatalogError, DeviceId, EntryRow};
+use rayon::prelude::*;
+
+use names::Names;
+
+/// `EntryKind::Folder` (see `common.proto`).
+const KIND_FOLDER: i32 = 2;
+/// Deepest parent chain followed when building a display path (guards against cycles).
+const MAX_DEPTH: usize = 4096;
+
+type Key = (i64, i64, i64);
+
+/// Sort orders of [`Query`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Sort {
+    /// By Name (case-insensitive).
+    #[default]
+    Name,
+    /// By size.
+    Size,
+    /// By modification time.
+    DateModified,
+}
+
+/// A search request.
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    /// Space-separated terms; every term must appear in the Name (case-insensitive).
+    pub text: String,
+    /// Sort order.
+    pub sort: Sort,
+    /// Reverse the order.
+    pub descending: bool,
+    /// Results to skip.
+    pub offset: usize,
+    /// Results to return (capped at 1000).
+    pub count: usize,
+    /// Only Entries of Devices owned by this User.
+    pub owner: Option<i64>,
+}
+
+/// One search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// Catalog id of the Device.
+    pub device_id: i64,
+    /// Device name.
+    pub device: String,
+    /// Mount Point joined with the Parent Path.
+    pub parent_path: String,
+    /// Name for display.
+    pub name: String,
+    /// True for Folders.
+    pub folder: bool,
+    /// Size in bytes, when known.
+    pub size: Option<i64>,
+    /// Modification time, Unix ns, when known.
+    pub mtime_ns: Option<i64>,
+}
+
+/// Results of [`Engine::search`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchResult {
+    /// Total matches.
+    pub total: usize,
+    /// The requested page.
+    pub hits: Vec<Hit>,
+}
+
+struct Device {
+    owner: i64,
+    name: String,
+}
+
+/// The in-RAM index.
+pub struct Engine {
+    slot_of: HashMap<Key, u32>,
+    key: Vec<Key>,
+    parent: Vec<i64>,
+    name: Vec<u32>,
+    kind: Vec<i32>,
+    size: Vec<Option<i64>>,
+    mtime: Vec<Option<i64>>,
+    alive: Vec<bool>,
+    names: Names,
+    devices: HashMap<i64, Device>,
+    mounts: HashMap<(i64, i64), String>,
+    last_seq: i64,
+}
+
+impl Engine {
+    /// Loads every Entry from the Catalog.
+    ///
+    /// # Errors
+    /// Catalog errors.
+    pub fn load(catalog: &Catalog) -> Result<Self, CatalogError> {
+        let mut e = Self {
+            slot_of: HashMap::new(),
+            key: Vec::new(),
+            parent: Vec::new(),
+            name: Vec::new(),
+            kind: Vec::new(),
+            size: Vec::new(),
+            mtime: Vec::new(),
+            alive: Vec::new(),
+            names: Names::new(),
+            devices: HashMap::new(),
+            mounts: HashMap::new(),
+            last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
+        };
+        catalog.for_each_entry(|row| e.upsert(&row))?;
+        e.refresh_meta(catalog)?;
+        Ok(e)
+    }
+
+    /// Applies Change Log records newer than the last one applied.
+    ///
+    /// # Errors
+    /// Catalog errors.
+    pub fn sync(&mut self, catalog: &Catalog) -> Result<usize, CatalogError> {
+        let mut applied = 0;
+        loop {
+            let changes = catalog.changes_since(self.last_seq, 50_000)?;
+            if changes.is_empty() {
+                break;
+            }
+            for c in &changes {
+                let key = (c.device.0, c.volume_id, c.local_id);
+                // Read the current row: a later Change may already have deleted it.
+                match catalog.entry(c.device, c.volume_id, c.local_id)? {
+                    Some(row) if !c.deleted => self.upsert(&row),
+                    _ => self.remove(key),
+                }
+                self.last_seq = c.seq;
+                applied += 1;
+            }
+        }
+        self.refresh_meta(catalog)?;
+        Ok(applied)
+    }
+
+    /// Entries currently searchable.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.alive.iter().filter(|a| **a).count()
+    }
+
+    /// Distinct Names held (each stored once).
+    #[must_use]
+    pub fn distinct_names(&self) -> usize {
+        self.names.len()
+    }
+
+    /// True when nothing is indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn refresh_meta(&mut self, catalog: &Catalog) -> Result<(), CatalogError> {
+        self.devices = catalog
+            .devices()?
+            .into_iter()
+            .map(|d| {
+                (
+                    d.id.0,
+                    Device {
+                        owner: d.owner_id,
+                        name: d.name,
+                    },
+                )
+            })
+            .collect();
+        self.mounts = catalog
+            .mount_points()?
+            .into_iter()
+            .map(|(DeviceId(d), v, m)| ((d, v), String::from_utf8_lossy(&m).into_owned()))
+            .collect();
+        Ok(())
+    }
+
+    fn upsert(&mut self, row: &EntryRow) {
+        let key = (row.device.0, row.volume_id, row.local_id);
+        let Some(name) = self.names.intern(&row.name, row.name_encoding) else {
+            return; // more than u32::MAX distinct Names: refuse rather than corrupt
+        };
+        let slot = if let Some(&s) = self.slot_of.get(&key) {
+            s as usize
+        } else {
+            let Ok(s) = u32::try_from(self.key.len()) else {
+                return;
+            };
+            self.slot_of.insert(key, s);
+            self.key.push(key);
+            self.parent.push(0);
+            self.name.push(0);
+            self.kind.push(0);
+            self.size.push(None);
+            self.mtime.push(None);
+            self.alive.push(false);
+            s as usize
+        };
+        self.parent[slot] = row.parent_local_id;
+        self.name[slot] = name;
+        self.kind[slot] = row.kind;
+        self.size[slot] = row.size;
+        self.mtime[slot] = row.mtime_ns;
+        self.alive[slot] = true;
+    }
+
+    fn remove(&mut self, key: Key) {
+        if let Some(&s) = self.slot_of.get(&key) {
+            self.alive[s as usize] = false;
+        }
+    }
+
+    /// Runs a Query.
+    #[must_use]
+    pub fn search(&self, q: &Query) -> SearchResult {
+        let terms: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
+        let owned = |slot: usize| {
+            q.owner.is_none_or(|o| {
+                self.devices
+                    .get(&self.key[slot].0)
+                    .is_some_and(|d| d.owner == o)
+            })
+        };
+        let mut hits: Vec<usize> = (0..self.key.len())
+            .into_par_iter()
+            .filter(|&s| {
+                self.alive[s] && owned(s) && {
+                    let lower = self.names.lower(self.name[s]);
+                    terms.iter().all(|t| lower.contains(t.as_str()))
+                }
+            })
+            .collect();
+        let total = hits.len();
+        let want = q.offset.saturating_add(q.count.min(1000)).min(total);
+        let cmp = |a: &usize, b: &usize| {
+            let o = match q.sort {
+                Sort::Name => self
+                    .names
+                    .lower(self.name[*a])
+                    .cmp(self.names.lower(self.name[*b])),
+                Sort::Size => self.size[*a].cmp(&self.size[*b]),
+                Sort::DateModified => self.mtime[*a].cmp(&self.mtime[*b]),
+            };
+            let o = if q.descending { o.reverse() } else { o };
+            o.then(a.cmp(b))
+        };
+        if want > 0 && want < hits.len() {
+            hits.select_nth_unstable_by(want - 1, cmp);
+            hits.truncate(want);
+        }
+        hits.sort_unstable_by(cmp);
+        SearchResult {
+            total,
+            hits: hits
+                .into_iter()
+                .skip(q.offset)
+                .map(|s| self.hit(s))
+                .collect(),
+        }
+    }
+
+    fn hit(&self, slot: usize) -> Hit {
+        let (device, volume, _) = self.key[slot];
+        let mount = self
+            .mounts
+            .get(&(device, volume))
+            .cloned()
+            .unwrap_or_default();
+        let sep = if mount.contains('\\') || mount.ends_with(':') {
+            '\\'
+        } else {
+            '/'
+        };
+        let mut parts = Vec::new();
+        let mut parent = self.parent[slot];
+        while parent != 0 && parts.len() < MAX_DEPTH {
+            let Some(&p) = self.slot_of.get(&(device, volume, parent)) else {
+                break;
+            };
+            parts.push(self.names.display(self.name[p as usize]));
+            parent = self.parent[p as usize];
+        }
+        parts.reverse();
+        let mut path = mount.trim_end_matches(['/', '\\']).to_owned();
+        for p in parts {
+            path.push(sep);
+            path.push_str(p);
+        }
+        Hit {
+            device_id: device,
+            device: self
+                .devices
+                .get(&device)
+                .map(|d| d.name.clone())
+                .unwrap_or_default(),
+            parent_path: path,
+            name: self.names.display(self.name[slot]).to_owned(),
+            folder: self.kind[slot] == KIND_FOLDER,
+            size: self.size[slot],
+            mtime_ns: self.mtime[slot],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,64 @@
+// Types shared by sync.proto and query.proto. Vocabulary: https://findex-search.github.io/glossary.
+// Compatibility rule inside findex.v1: only add fields or enum values; never renumber, reuse or
+// change the type of a field. Removed fields become `reserved`.
+syntax = "proto3";
+
+package findex.v1;
+
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  ENTRY_KIND_FILE = 1;
+  ENTRY_KIND_FOLDER = 2;
+  // Symbolic link or junction/mount point (Windows name-surrogate reparse tags only). Never
+  // followed by the Agent. Other reparse points (cloud placeholders, WOF, dedup) are Files.
+  ENTRY_KIND_LINK = 3;
+}
+
+// How `RawName.bytes` is encoded. Names are bytes because Linux allows non-UTF-8 names and NTFS
+// allows unpaired UTF-16 surrogates; a proto3 `string` can hold neither.
+enum NameEncoding {
+  NAME_ENCODING_UNSPECIFIED = 0;
+  // Valid UTF-8 (the common case on every Platform).
+  NAME_ENCODING_UTF8 = 1;
+  // Arbitrary bytes as returned by the Linux/Android kernel.
+  NAME_ENCODING_POSIX_BYTES = 2;
+  // UTF-16LE code units, possibly ill-formed, as returned by Windows.
+  NAME_ENCODING_UTF16LE = 3;
+}
+
+message RawName {
+  bytes bytes = 1;
+  NameEncoding encoding = 2;
+}
+
+// Attributes of one Entry. Optional fields are absent when the Volume's Capabilities don't allow
+// reading them; absence never means zero.
+message Attributes {
+  optional uint64 size = 1;
+  // Times are Unix nanoseconds, UTC, from the Device's clock.
+  optional int64 date_modified_ns = 2;
+  optional int64 date_created_ns = 3;
+  // Windows FILE_ATTRIBUTE_* bits.
+  optional uint32 windows_attributes = 4;
+  // POSIX st_mode.
+  optional uint32 mode = 5;
+  optional uint32 uid = 6;
+  optional uint32 gid = 7;
+  // Number of hard links; >1 means other Entries share the content.
+  optional uint32 link_count = 8;
+  // Link target as stored, for ENTRY_KIND_LINK.
+  optional RawName link_target = 9;
+  // Content Type detected by the Agent from Magic Bytes (e.g. "png"). When the Agent only has a
+  // MIME type from the OS (MediaStore, SAF), it maps it and sets content_type_from_mime.
+  optional string content_type = 10;
+  optional bool content_type_from_mime = 15;
+  // Field 11 reserved for quick_key, 12 for content_hash (later).
+  reserved 11, 12;
+  // Raw Magic Bytes, only when Local Policy allows capture for the Index Root. Stored on disk in
+  // the Catalog, never in the Search Engine's RAM.
+  optional bytes magic_bytes = 13;
+  // Set when the Entry is a cloud placeholder (OneDrive/iCloud "online-only"): content reads
+  // would download it, so Transfers and Magic Bytes capture skip it.
+  optional bool cloud_placeholder = 14;
+  // Access time is deliberately absent: it changes on every read and would flood Changes.
+}

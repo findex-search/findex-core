@@ -1,0 +1,89 @@
+// Client <-> Server query contract. The HTTPS JSON API is generated from these messages
+// (proto3 JSON mapping), so there is one schema for Queries, not two.
+syntax = "proto3";
+
+package findex.v1;
+
+import "findex/v1/common.proto";
+
+enum Availability {
+  AVAILABILITY_UNSPECIFIED = 0;
+  AVAILABILITY_ONLINE = 1;
+  AVAILABILITY_OFFLINE = 2;
+}
+
+enum EntryState {
+  ENTRY_STATE_UNSPECIFIED = 0;
+  ENTRY_STATE_PRESENT = 1;
+  ENTRY_STATE_DELETED = 2;
+}
+
+enum SortField {
+  SORT_FIELD_UNSPECIFIED = 0;
+  SORT_FIELD_NAME = 1;
+  SORT_FIELD_PATH = 2;
+  SORT_FIELD_SIZE = 3;
+  SORT_FIELD_EXTENSION = 4;
+  SORT_FIELD_DATE_MODIFIED = 5;
+  SORT_FIELD_DATE_CREATED = 6;
+  SORT_FIELD_ATTRIBUTES = 7;
+  SORT_FIELD_DEVICE = 8;
+}
+
+message MatchOptions {
+  bool match_case = 1;
+  bool match_whole_word = 2;
+  bool match_path = 3;
+  bool match_diacritics = 4;
+  bool regex = 5;
+  bool match_prefix = 6;
+  bool match_suffix = 7;
+  bool ignore_punctuation = 8;
+  bool ignore_whitespace = 9;
+}
+
+message QueryRequest {
+  // A Query in findex Query Syntax.
+  string query = 1;
+  MatchOptions options = 2;
+  // Optional second Query applied on top (Everything's FILTER_SEARCH), with its own options.
+  string filter = 3;
+  MatchOptions filter_options = 4;
+  SortField sort = 5;
+  bool descending = 6;
+  uint64 offset = 7;
+  uint32 count = 8;
+  // Returned by a previous response; pages against the same result set while it is valid.
+  bytes result_set_token = 9;
+  bool include_deleted = 10;
+  // Upper bound the Client will wait; the Server may cap it lower.
+  uint32 timeout_ms = 11;
+}
+
+// One Entry as a Client sees it. Display strings are lossy UTF-8 conversions; `raw_name` keeps
+// the exact bytes for Transfers and exact matching.
+message Result {
+  uint64 entry_id = 1;
+  string device_id = 2;
+  string device_name = 3;
+  // Mount Point joined with the Parent Path, in the Device's native separator.
+  string display_parent_path = 4;
+  string display_name = 5;
+  RawName raw_name = 6;
+  EntryKind kind = 7;
+  Attributes attributes = 8;
+  Availability availability = 9;
+  EntryState entry_state = 10;
+  // ~25-byte ThumbHash placeholder, when the Entry has one.
+  bytes thumbhash = 11;
+  // Whether a Mini Thumbnail is stored (fetch it through the thumbnail URL).
+  bool has_mini_thumbnail = 12;
+}
+
+message QueryResponse {
+  uint64 total_results = 1;
+  repeated Result results = 2;
+  bytes result_set_token = 3;
+  // True when the timeout cut the search short; total_results is then a lower bound.
+  bool partial = 4;
+}
