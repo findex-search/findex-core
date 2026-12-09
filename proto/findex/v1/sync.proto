@@ -340,6 +340,11 @@ message ThumbnailRequest {
   // Longest side in pixels, at most 1024 and at most the Local Policy's limit.
   uint32 max_size = 4;
   ThumbnailKind kind = 5;
+  // As in TransferRequest: the File's path as the Catalog shows it (a hint, checked against
+  // local_id), and the version the Server knows; a changed File is answered as unavailable.
+  string path_hint = 6;
+  optional uint64 expected_size = 7;
+  optional int64 expected_date_modified_ns = 8;
 }
 
 // ---------- Misc ----------
