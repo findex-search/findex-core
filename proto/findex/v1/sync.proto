@@ -329,6 +329,8 @@ message ThumbnailUpload {
   uint64 request_id = 10;
   // True when the Agent can't make one (unsupported, denied, changed); image is then empty.
   bool unavailable = 11;
+  // With `unavailable`: only for now (rate limit, busy). The Server doesn't remember the answer.
+  bool retry_later = 13;
 }
 
 // Server -> Agent: make a thumbnail. LIVE answers a Client; MINI re-requests a Mini Thumbnail
