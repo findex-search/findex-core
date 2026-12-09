@@ -70,6 +70,26 @@ pub struct Hit {
     pub mtime_ns: Option<i64>,
 }
 
+/// Item, Folder and size totals over a set of Entries (for a status bar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Files, Folders and links.
+    pub items: usize,
+    /// Folders among them.
+    pub folders: usize,
+    /// Summed size of the Files whose size is known, in bytes.
+    pub size: u64,
+}
+
+impl Counts {
+    fn add(mut self, other: Self) -> Self {
+        self.items += other.items;
+        self.folders += other.folders;
+        self.size = self.size.saturating_add(other.size);
+        self
+    }
+}
+
 /// Results of [`Engine::search`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchResult {
@@ -77,6 +97,10 @@ pub struct SearchResult {
     pub total: usize,
     /// The requested page.
     pub hits: Vec<Hit>,
+    /// Totals over all matches.
+    pub matched: Counts,
+    /// Totals over every Entry the caller may see (the whole index for them).
+    pub indexed: Counts,
 }
 
 struct Device {
@@ -247,6 +271,15 @@ impl Engine {
             })
             .collect();
         let total = hits.len();
+        let matched = hits
+            .par_iter()
+            .map(|&s| self.counts(s))
+            .reduce(Counts::default, Counts::add);
+        let indexed = (0..self.key.len())
+            .into_par_iter()
+            .filter(|&s| self.alive[s] && owned(s))
+            .map(|s| self.counts(s))
+            .reduce(Counts::default, Counts::add);
         let want = q.offset.saturating_add(q.count.min(1000)).min(total);
         let cmp = |a: &usize, b: &usize| {
             let o = match q.sort {
@@ -267,11 +300,28 @@ impl Engine {
         hits.sort_unstable_by(cmp);
         SearchResult {
             total,
+            matched,
+            indexed,
             hits: hits
                 .into_iter()
                 .skip(q.offset)
                 .map(|s| self.hit(s))
                 .collect(),
+        }
+    }
+
+    fn counts(&self, slot: usize) -> Counts {
+        let folder = self.kind[slot] == KIND_FOLDER;
+        Counts {
+            items: 1,
+            folders: usize::from(folder),
+            size: if folder {
+                0
+            } else {
+                self.size[slot]
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0)
+            },
         }
     }
 

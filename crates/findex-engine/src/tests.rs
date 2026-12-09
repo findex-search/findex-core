@@ -99,6 +99,22 @@ fn loads_searches_and_builds_display_paths() -> Result<(), CatalogError> {
             mtime_ns: None,
         }
     );
+    assert_eq!(
+        r.matched,
+        Counts {
+            items: 1,
+            folders: 0,
+            size: 10
+        }
+    );
+    assert_eq!(
+        r.indexed,
+        Counts {
+            items: 4,
+            folders: 2,
+            size: 40
+        }
+    );
     Ok(())
 }
 
