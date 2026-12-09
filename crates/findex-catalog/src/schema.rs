@@ -117,10 +117,19 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE devices ADD COLUMN push_endpoint TEXT;
     ",
+    // v11: per-User preferences (Bookmarks, Filters) as JSON, shared by all of a User's clients.
+    r"
+    CREATE TABLE user_prefs (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (user_id, key)
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 10;
+pub(crate) const LATEST: u32 = 11;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

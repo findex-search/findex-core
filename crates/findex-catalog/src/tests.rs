@@ -465,3 +465,16 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
     );
     Ok(())
 }
+
+#[test]
+fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
+    let cat = Catalog::open_in_memory()?;
+    let alex = cat.ensure_user("alex")?;
+    let sam = cat.ensure_user("sam")?;
+    assert_eq!(cat.user_pref(alex, "bookmarks")?, None);
+    cat.set_user_pref(alex, "bookmarks", "[1]")?;
+    cat.set_user_pref(alex, "bookmarks", "[2]")?;
+    assert_eq!(cat.user_pref(alex, "bookmarks")?.as_deref(), Some("[2]"));
+    assert_eq!(cat.user_pref(sam, "bookmarks")?, None);
+    Ok(())
+}

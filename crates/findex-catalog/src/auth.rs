@@ -191,4 +191,32 @@ impl Catalog {
         tx.commit()?;
         Ok(EnrollOutcome::Enrolled(id))
     }
+
+    /// A User preference (JSON text), if set.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn user_pref(&self, user_id: i64, key: &str) -> Result<Option<String>, CatalogError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM user_prefs WHERE user_id = ?1 AND key = ?2",
+                params![user_id, key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Stores a User preference, replacing the old value.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn set_user_pref(&self, user_id: i64, key: &str, value: &str) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "INSERT INTO user_prefs (user_id, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value",
+            params![user_id, key, value],
+        )?;
+        Ok(())
+    }
 }
