@@ -85,7 +85,7 @@ fn loads_searches_and_builds_display_paths() -> Result<(), CatalogError> {
     )?;
     let e = Engine::load(&cat)?;
     assert_eq!(e.len(), 4);
-    let r = e.search(&query("notes"));
+    let r = e.search(&query("notes")).expect("valid query");
     assert_eq!(r.total, 1);
     assert_eq!(
         r.hits[0],
@@ -146,7 +146,7 @@ fn sync_applies_later_batches_incrementally() -> Result<(), CatalogError> {
         ),
     )?;
     assert_eq!(e.sync(&cat)?, 3); // 1 upsert + 2 deletes (folder and a.mkv)
-    let r = e.search(&query("mkv"));
+    let r = e.search(&query("mkv")).expect("valid query");
     assert_eq!(names(&r), ["c.mkv"]);
     assert_eq!(r.hits[0].parent_path, "/mnt/data");
     assert_eq!(e.sync(&cat)?, 0);
@@ -170,11 +170,11 @@ fn sorting_paging_and_terms() -> Result<(), CatalogError> {
     )?;
     let e = Engine::load(&cat)?;
     assert_eq!(
-        names(&e.search(&query("report"))),
+        names(&e.search(&query("report")).expect("valid query")),
         ["a report.pdf", "b report.pdf", "c report.doc"]
     );
     assert_eq!(
-        names(&e.search(&query("REPORT pdf"))),
+        names(&e.search(&query("REPORT pdf")).expect("valid query")),
         ["a report.pdf", "b report.pdf"]
     );
     let by_size = Query {
@@ -183,7 +183,7 @@ fn sorting_paging_and_terms() -> Result<(), CatalogError> {
         ..query("report")
     };
     assert_eq!(
-        names(&e.search(&by_size)),
+        names(&e.search(&by_size).expect("valid query")),
         ["b report.pdf", "c report.doc", "a report.pdf"]
     );
     let page = Query {
@@ -191,7 +191,7 @@ fn sorting_paging_and_terms() -> Result<(), CatalogError> {
         count: 1,
         ..query("report")
     };
-    let r = e.search(&page);
+    let r = e.search(&page).expect("valid query");
     assert_eq!((r.total, names(&r)), (3, vec!["b report.pdf"]));
     Ok(())
 }
@@ -207,14 +207,77 @@ fn owner_filter_hides_other_users_devices() -> Result<(), CatalogError> {
     )?;
     cat.apply_batch(b, &batch(1, vec![rec(1, 0, "sam.txt", EntryKind::File, 1)]))?;
     let e = Engine::load(&cat)?;
-    assert_eq!(e.search(&query("txt")).total, 2);
+    assert_eq!(e.search(&query("txt")).expect("valid query").total, 2);
     let alex = cat.ensure_user("alex")?;
     assert_eq!(
-        names(&e.search(&Query {
-            owner: Some(alex),
-            ..query("txt")
-        })),
+        names(
+            &e.search(&Query {
+                owner: Some(alex),
+                ..query("txt")
+            })
+            .expect("valid query")
+        ),
         ["alex.txt"]
     );
+    Ok(())
+}
+
+#[test]
+fn query_syntax_end_to_end() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    let nas = device(&cat, "alex", "nas", b"k2", "/srv")?;
+    cat.apply_batch(
+        pc,
+        &batch(
+            1,
+            vec![
+                rec(1, 0, "Users", EntryKind::Folder, 0),
+                rec(2, 1, "alex", EntryKind::Folder, 0),
+                rec(3, 2, "Downloads", EntryKind::Folder, 0),
+                rec(4, 3, "song.mp3", EntryKind::File, 5 * 1024 * 1024),
+                rec(5, 3, "Setup.EXE", EntryKind::File, 2 * 1024 * 1024 * 1024),
+                rec(6, 2, "notes.txt", EntryKind::File, 100),
+                rec(7, 2, "song.mp3.txt", EntryKind::File, 10),
+            ],
+        ),
+    )?;
+    cat.apply_batch(
+        nas,
+        &batch(1, vec![rec(1, 0, "music.flac", EntryKind::File, 0)]),
+    )?;
+    let e = Engine::load(&cat)?;
+    let found = |q: &str| {
+        let mut r = names(&e.search(&query(q)).expect("valid query"))
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        r.sort();
+        r
+    };
+    assert_eq!(found("*.mp3"), ["song.mp3"]);
+    assert_eq!(found("song !txt"), ["song.mp3"]);
+    assert_eq!(found("ext:mp3;flac"), ["music.flac", "song.mp3"]);
+    assert_eq!(found("audio:"), ["music.flac", "song.mp3"]);
+    assert_eq!(found("exe: | notes"), ["Setup.EXE", "notes.txt"]);
+    assert_eq!(found("size:>1gb"), ["Setup.EXE"]);
+    assert_eq!(found("size:empty"), ["music.flac"]);
+    assert_eq!(found("\\downloads\\ file:"), ["Setup.EXE", "song.mp3"]);
+    assert_eq!(found("folder: alex"), ["alex"]);
+    assert_eq!(
+        found("parent:c:\\users\\alex"),
+        ["Downloads", "notes.txt", "song.mp3.txt"]
+    );
+    assert_eq!(found("case:setup"), Vec::<String>::new());
+    assert_eq!(found("case:Setup"), ["Setup.EXE"]);
+    assert_eq!(found("device:nas"), ["music.flac"]);
+    assert_eq!(found("root:"), ["Users", "music.flac"]);
+    assert_eq!(found("depth:3 file:"), ["notes.txt", "song.mp3.txt"]);
+    assert_eq!(found("stem:song ext:txt"), ["song.mp3.txt"]);
+    assert_eq!(found("<song | music> !ext:txt"), ["music.flac", "song.mp3"]);
+    assert_eq!(found("regex:^s.*3$"), ["song.mp3"]);
+    assert_eq!(found("ww:song"), ["song.mp3", "song.mp3.txt"]);
+    assert_eq!(found("count:1 ext:mp3;flac").len(), 1);
+    assert!(e.search(&query("content:abc")).is_err());
     Ok(())
 }

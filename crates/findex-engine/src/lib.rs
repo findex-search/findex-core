@@ -5,7 +5,10 @@
 //! which the benchmarks measured at a ~27 ms median for 5.6 M real names on NAS-class hardware.
 //! The trigram index and query planner from `findex-bench` plug in behind [`Engine::search`] next.
 
+mod eval;
 mod names;
+mod query;
+mod values;
 
 use std::collections::HashMap;
 
@@ -13,6 +16,16 @@ use findex_catalog::{Catalog, CatalogError, DeviceId, EntryRow};
 use rayon::prelude::*;
 
 use names::Names;
+pub use query::QueryError;
+
+/// Macro names and the extensions behind them (`audio:`, `image:` …), for clients' Filter lists.
+#[must_use]
+pub fn macros() -> Vec<(&'static str, Vec<&'static str>)> {
+    query::MACROS
+        .iter()
+        .map(|(name, exts)| (*name, exts.split(';').collect()))
+        .collect()
+}
 
 /// `EntryKind::Folder` (see `common.proto`).
 const KIND_FOLDER: i32 = 2;
@@ -37,7 +50,8 @@ pub enum Sort {
 /// A search request.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
-    /// Space-separated terms; every term must appear in the Name (case-insensitive).
+    /// The Query in findex Query Syntax (a superset of the Everything app's syntax, see
+    /// the module docs of `query.rs`). Empty matches everything.
     pub text: String,
     /// Sort order.
     pub sort: Sort,
@@ -49,6 +63,8 @@ pub struct Query {
     pub count: usize,
     /// Only Entries of Devices owned by this User.
     pub owner: Option<i64>,
+    /// "Now" for relative dates (`dm:today`), Unix ns; `None` uses the system clock.
+    pub now_ns: Option<i64>,
 }
 
 /// One search result.
@@ -251,9 +267,18 @@ impl Engine {
     }
 
     /// Runs a Query.
-    #[must_use]
-    pub fn search(&self, q: &Query) -> SearchResult {
-        let terms: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
+    ///
+    /// # Errors
+    /// The Query uses an unsupported Filter or a malformed value.
+    pub fn search(&self, q: &Query) -> Result<SearchResult, QueryError> {
+        let now = q.now_ns.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0)
+        });
+        let parsed = query::parse(&q.text, now)?;
         let owned = |slot: usize| {
             q.owner.is_none_or(|o| {
                 self.devices
@@ -264,23 +289,11 @@ impl Engine {
         let mut hits: Vec<usize> = (0..self.key.len())
             .into_par_iter()
             .filter(|&s| {
-                self.alive[s] && owned(s) && {
-                    let lower = self.names.lower(self.name[s]);
-                    terms.iter().all(|t| lower.contains(t.as_str()))
-                }
+                self.alive[s]
+                    && owned(s)
+                    && eval::eval(&parsed.root, &mut eval::Entry::new(self, s))
             })
             .collect();
-        let total = hits.len();
-        let matched = hits
-            .par_iter()
-            .map(|&s| self.counts(s))
-            .reduce(Counts::default, Counts::add);
-        let indexed = (0..self.key.len())
-            .into_par_iter()
-            .filter(|&s| self.alive[s] && owned(s))
-            .map(|s| self.counts(s))
-            .reduce(Counts::default, Counts::add);
-        let want = q.offset.saturating_add(q.count.min(1000)).min(total);
         let cmp = |a: &usize, b: &usize| {
             let o = match q.sort {
                 Sort::Name => self
@@ -293,12 +306,32 @@ impl Engine {
             let o = if q.descending { o.reverse() } else { o };
             o.then(a.cmp(b))
         };
+        // `count:` keeps the first n in the requested order, as in the Everything app.
+        if let Some(limit) = parsed.limit
+            && limit < hits.len()
+        {
+            if limit > 0 {
+                hits.select_nth_unstable_by(limit - 1, cmp);
+            }
+            hits.truncate(limit);
+        }
+        let total = hits.len();
+        let matched = hits
+            .par_iter()
+            .map(|&s| self.counts(s))
+            .reduce(Counts::default, Counts::add);
+        let indexed = (0..self.key.len())
+            .into_par_iter()
+            .filter(|&s| self.alive[s] && owned(s))
+            .map(|s| self.counts(s))
+            .reduce(Counts::default, Counts::add);
+        let want = q.offset.saturating_add(q.count.min(1000)).min(total);
         if want > 0 && want < hits.len() {
             hits.select_nth_unstable_by(want - 1, cmp);
             hits.truncate(want);
         }
         hits.sort_unstable_by(cmp);
-        SearchResult {
+        Ok(SearchResult {
             total,
             matched,
             indexed,
@@ -307,7 +340,7 @@ impl Engine {
                 .skip(q.offset)
                 .map(|s| self.hit(s))
                 .collect(),
-        }
+        })
     }
 
     fn counts(&self, slot: usize) -> Counts {
@@ -325,13 +358,14 @@ impl Engine {
         }
     }
 
-    fn hit(&self, slot: usize) -> Hit {
+    /// Parent path of `slot` (Mount Point joined with the parent folders), its separator and the
+    /// number of parents.
+    pub(crate) fn parent_path(&self, slot: usize) -> (String, char, usize) {
         let (device, volume, _) = self.key[slot];
         let mount = self
             .mounts
             .get(&(device, volume))
-            .cloned()
-            .unwrap_or_default();
+            .map_or("", String::as_str);
         let sep = if mount.contains('\\') || mount.ends_with(':') {
             '\\'
         } else {
@@ -348,10 +382,17 @@ impl Engine {
         }
         parts.reverse();
         let mut path = mount.trim_end_matches(['/', '\\']).to_owned();
+        let depth = path.split(['/', '\\']).filter(|c| !c.is_empty()).count() + parts.len();
         for p in parts {
             path.push(sep);
             path.push_str(p);
         }
+        (path, sep, depth)
+    }
+
+    fn hit(&self, slot: usize) -> Hit {
+        let device = self.key[slot].0;
+        let (path, _, _) = self.parent_path(slot);
         Hit {
             device_id: device,
             device: self
