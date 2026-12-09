@@ -500,7 +500,7 @@ impl Parser {
             }));
         }
         let target = target.unwrap_or(
-            if mods.path || text.contains(['\\', '/']) || is_drive(text) {
+            if mods.path || (!mods.regex && (text.contains(['\\', '/']) || is_drive(text))) {
                 Target::FullPath
             } else {
                 Target::Name

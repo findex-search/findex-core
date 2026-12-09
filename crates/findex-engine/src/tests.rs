@@ -276,6 +276,8 @@ fn query_syntax_end_to_end() -> Result<(), CatalogError> {
     assert_eq!(found("stem:song ext:txt"), ["song.mp3.txt"]);
     assert_eq!(found("<song | music> !ext:txt"), ["music.flac", "song.mp3"]);
     assert_eq!(found("regex:^s.*3$"), ["song.mp3"]);
+    // A regex escape isn't a path separator.
+    assert_eq!(found(r"regex:^song\.mp3$"), ["song.mp3"]);
     assert_eq!(found("ww:song"), ["song.mp3", "song.mp3.txt"]);
     assert_eq!(found("count:1 ext:mp3;flac").len(), 1);
     assert!(e.search(&query("content:abc")).is_err());
