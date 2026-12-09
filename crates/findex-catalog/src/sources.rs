@@ -148,4 +148,37 @@ impl Catalog {
             )
             .optional()?)
     }
+
+    /// Stores where to wake a Device (`None` forgets it).
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn set_push_endpoint(
+        &self,
+        device: DeviceId,
+        url: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE devices SET push_endpoint = ?2 WHERE id = ?1",
+            params![device.0, url],
+        )?;
+        Ok(())
+    }
+
+    /// Where to wake a Device, if it registered one.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn push_endpoint(&self, device: DeviceId) -> Result<Option<String>, CatalogError> {
+        use rusqlite::OptionalExtension as _;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT push_endpoint FROM devices WHERE id = ?1",
+                params![device.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
 }

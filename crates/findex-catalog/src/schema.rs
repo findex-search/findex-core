@@ -113,10 +113,14 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE volumes ADD COLUMN last_synced_ns INTEGER;
     ",
+    // v10: where to wake a Device that isn't connected (UnifiedPush endpoint).
+    r"
+    ALTER TABLE devices ADD COLUMN push_endpoint TEXT;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 9;
+pub(crate) const LATEST: u32 = 10;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

@@ -298,6 +298,14 @@ fn active(
             catalog.reconcile_end(device, r.volume_id, r.epoch, r.complete)?;
             Vec::new()
         }
+        Body::PushEndpoint(p) => {
+            // Only plain http(s) URLs of sane length: the Server will POST to it.
+            let url = p.url.trim();
+            let ok =
+                (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 512;
+            catalog.set_push_endpoint(device, ok.then_some(url))?;
+            Vec::new()
+        }
         Body::Ping(_) => vec![reply(server_message::Body::Pong(Pong {
             server_time_ns: now_ns,
         }))],

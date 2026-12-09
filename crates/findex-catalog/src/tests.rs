@@ -426,6 +426,12 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
             .any(|d| d.volumes.iter().any(|v| v.hidden))
     );
     assert!(!cat.set_volume_hidden(dev, 999, true)?);
+    assert_eq!(cat.push_endpoint(dev)?, None);
+    cat.set_push_endpoint(dev, Some("https://ntfy.example/upABC?up=1"))?;
+    assert_eq!(
+        cat.push_endpoint(dev)?.as_deref(),
+        Some("https://ntfy.example/upABC?up=1")
+    );
     // The Index Roots announced are listed, so an SD card shows as itself, not its Mount Point.
     let root = |p: &str| RawName {
         bytes: p.as_bytes().to_vec(),

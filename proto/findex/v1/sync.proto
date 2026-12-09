@@ -24,6 +24,7 @@ message AgentMessage {
     AgentStatus status = 11;
     ThumbnailsRevoked thumbnails_revoked = 12;
     Enroll enroll = 13;
+    PushEndpoint push_endpoint = 16;
   }
   // Logical stream: 0 = control and Batches; a Transfer uses its transfer_id. Implementations
   // send stream-0 messages before queued Transfer data (priority).
@@ -161,6 +162,12 @@ message DiskInfo {
   optional uint64 bad_sectors = 17;
   // Firmware revision of the disk.
   string firmware = 18;
+}
+
+// Where the Server can wake this Device (a UnifiedPush endpoint, e.g. an ntfy topic URL) when
+// it's needed while not connected (a Transfer or Live Thumbnail request). Empty: forget it.
+message PushEndpoint {
+  string url = 1;
 }
 
 // Sent instead of a Hello by a Device that isn't enrolled yet. `secret` comes from the one-time
