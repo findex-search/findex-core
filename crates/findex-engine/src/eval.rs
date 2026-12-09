@@ -4,17 +4,47 @@
 use crate::query::{Mods, Node, Pattern, Target, Term, Test};
 use crate::{Engine, KIND_FOLDER};
 
+/// Full paths and depths of all folders, built once per Query that needs paths, so each Entry
+/// finds its parent path with one lookup instead of walking its parents.
+pub(crate) struct Folders {
+    paths: Vec<Option<(Box<str>, usize)>>,
+}
+
+impl Folders {
+    pub(crate) fn build(engine: &Engine) -> Self {
+        use rayon::prelude::*;
+        let paths = (0..engine.key.len())
+            .into_par_iter()
+            .map(|s| {
+                (engine.alive[s] && engine.kind[s] == KIND_FOLDER).then(|| {
+                    let (parent, sep, depth) = engine.parent_path(s);
+                    let name = engine.names.display(engine.name[s]);
+                    let full = if parent.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{parent}{sep}{name}")
+                    };
+                    (full.into_boxed_str(), depth + 1)
+                })
+            })
+            .collect();
+        Self { paths }
+    }
+}
+
 /// Per-Entry values computed on first use.
 pub(crate) struct Entry<'a> {
     engine: &'a Engine,
+    folders: Option<&'a Folders>,
     slot: usize,
     parent: Option<(String, char, usize)>,
 }
 
 impl<'a> Entry<'a> {
-    pub(crate) fn new(engine: &'a Engine, slot: usize) -> Self {
+    pub(crate) fn new(engine: &'a Engine, folders: Option<&'a Folders>, slot: usize) -> Self {
         Self {
             engine,
+            folders,
             slot,
             parent: None,
         }
@@ -34,8 +64,25 @@ impl<'a> Entry<'a> {
 
     /// Parent path, its separator and the number of parents.
     fn parent(&mut self) -> &(String, char, usize) {
-        let (engine, slot) = (self.engine, self.slot);
-        self.parent.get_or_insert_with(|| engine.parent_path(slot))
+        let (engine, slot, folders) = (self.engine, self.slot, self.folders);
+        self.parent.get_or_insert_with(|| {
+            let (device, volume, _) = engine.key[slot];
+            let cached = folders.and_then(|f| {
+                let p = *engine.slot_of.get(&(device, volume, engine.parent[slot]))?;
+                f.paths.get(p as usize)?.as_ref()
+            });
+            match cached {
+                Some((path, depth)) => {
+                    let sep = if path.contains('\\') || path.ends_with(':') {
+                        '\\'
+                    } else {
+                        '/'
+                    };
+                    ((**path).to_owned(), sep, *depth)
+                }
+                None => engine.parent_path(slot),
+            }
+        })
     }
 
     fn full_path(&mut self) -> String {
@@ -72,7 +119,7 @@ fn split_ext(name: &str) -> (&str, &str) {
 }
 
 /// True when evaluating `node` builds a full path (evaluated last inside an AND).
-fn costly(node: &Node) -> bool {
+pub(crate) fn costly(node: &Node) -> bool {
     match node {
         Node::And(v) | Node::Or(v) => v.iter().any(costly),
         Node::Not(n) => costly(n),

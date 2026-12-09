@@ -286,12 +286,16 @@ impl Engine {
                     .is_some_and(|d| d.owner == o)
             })
         };
+        let folders = eval::costly(&parsed.root).then(|| eval::Folders::build(self));
         let mut hits: Vec<usize> = (0..self.key.len())
             .into_par_iter()
             .filter(|&s| {
                 self.alive[s]
                     && owned(s)
-                    && eval::eval(&parsed.root, &mut eval::Entry::new(self, s))
+                    && eval::eval(
+                        &parsed.root,
+                        &mut eval::Entry::new(self, folders.as_ref(), s),
+                    )
             })
             .collect();
         let cmp = |a: &usize, b: &usize| {
