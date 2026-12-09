@@ -1,13 +1,35 @@
 //! Evaluates a parsed Query ([`crate::query`]) against one Entry. Full paths are built only when
 //! a term needs them, and AND evaluates cheap terms before path terms.
 
+use std::borrow::Cow;
+
 use crate::query::{Mods, Node, Pattern, Target, Term, Test};
 use crate::{Engine, KIND_FOLDER};
 
-/// Full paths and depths of all folders, built once per Query that needs paths, so each Entry
-/// finds its parent path with one lookup instead of walking its parents.
+/// A folder's full path in display and lowercase form, its separator and number of parents.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderPath {
+    display: Box<str>,
+    lower: Box<str>,
+    sep: char,
+    depth: usize,
+}
+
+impl FolderPath {
+    fn new(display: String, sep: char, depth: usize) -> Self {
+        Self {
+            lower: display.to_lowercase().into_boxed_str(),
+            display: display.into_boxed_str(),
+            sep,
+            depth,
+        }
+    }
+}
+
+/// Full paths of all folders, built once per Query that needs paths, so each Entry finds its
+/// parent path with one lookup instead of walking its parents.
 pub(crate) struct Folders {
-    paths: Vec<Option<(Box<str>, usize)>>,
+    paths: Vec<Option<FolderPath>>,
 }
 
 impl Folders {
@@ -24,7 +46,7 @@ impl Folders {
                     } else {
                         format!("{parent}{sep}{name}")
                     };
-                    (full.into_boxed_str(), depth + 1)
+                    FolderPath::new(full, sep, depth + 1)
                 })
             })
             .collect();
@@ -37,7 +59,7 @@ pub(crate) struct Entry<'a> {
     engine: &'a Engine,
     folders: Option<&'a Folders>,
     slot: usize,
-    parent: Option<(String, char, usize)>,
+    parent: Option<Cow<'a, FolderPath>>,
 }
 
 impl<'a> Entry<'a> {
@@ -50,11 +72,11 @@ impl<'a> Entry<'a> {
         }
     }
 
-    fn name(&self) -> &str {
+    fn name(&self) -> &'a str {
         self.engine.names.display(self.engine.name[self.slot])
     }
 
-    fn lower(&self) -> &str {
+    fn lower(&self) -> &'a str {
         self.engine.names.lower(self.engine.name[self.slot])
     }
 
@@ -62,8 +84,8 @@ impl<'a> Entry<'a> {
         self.engine.kind[self.slot] == KIND_FOLDER
     }
 
-    /// Parent path, its separator and the number of parents.
-    fn parent(&mut self) -> &(String, char, usize) {
+    /// The parent folder's path (the Mount Point for top-level Entries).
+    fn parent(&mut self) -> &FolderPath {
         let (engine, slot, folders) = (self.engine, self.slot, self.folders);
         self.parent.get_or_insert_with(|| {
             let (device, volume, _) = engine.key[slot];
@@ -71,29 +93,52 @@ impl<'a> Entry<'a> {
                 let p = *engine.slot_of.get(&(device, volume, engine.parent[slot]))?;
                 f.paths.get(p as usize)?.as_ref()
             });
-            match cached {
-                Some((path, depth)) => {
-                    let sep = if path.contains('\\') || path.ends_with(':') {
-                        '\\'
-                    } else {
-                        '/'
-                    };
-                    ((**path).to_owned(), sep, *depth)
-                }
-                None => engine.parent_path(slot),
-            }
+            cached.map_or_else(
+                || {
+                    let (path, sep, depth) = engine.parent_path(slot);
+                    Cow::Owned(FolderPath::new(path, sep, depth))
+                },
+                Cow::Borrowed,
+            )
         })
     }
 
-    fn full_path(&mut self) -> String {
-        let name = self.engine.names.display(self.engine.name[self.slot]);
-        let (parent, sep, _) = self.parent();
-        if parent.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{parent}{sep}{name}")
+    /// Matches `p` against the full path without building it for case-insensitive substrings.
+    fn full_path_matches(&mut self, p: &Pattern, case: bool) -> bool {
+        let (name, lower) = (self.name(), self.lower());
+        let parent = self.parent();
+        if parent.display.is_empty() {
+            return find(p, case, name, Some(lower));
         }
+        if let Pattern::Sub(needle) = p
+            && !case
+        {
+            return joined_contains(&parent.lower, parent.sep, lower, needle);
+        }
+        let full = format!("{}{}{name}", parent.display, parent.sep);
+        find(p, case, &full, None)
     }
+}
+
+/// True when `a + sep + b` contains `needle`, without allocating the joined string for the
+/// common cases.
+fn joined_contains(a: &str, sep: char, b: &str, needle: &str) -> bool {
+    if a.contains(needle) || b.contains(needle) {
+        return true;
+    }
+    if needle.len() < 2 && !needle.starts_with(sep) {
+        return false;
+    }
+    // A match across the separator lies within needle.len() bytes on each side.
+    let mut from = a.len().saturating_sub(needle.len());
+    while !a.is_char_boundary(from) {
+        from += 1;
+    }
+    let mut to = needle.len().min(b.len());
+    while !b.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("{}{sep}{}", &a[from..], &b[..to]).contains(needle)
 }
 
 fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
@@ -161,8 +206,11 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
             let (lower, _) = split_ext(e.lower());
             find(p, case, stem, Some(lower))
         }
-        Test::Text(Target::FullPath, p) => find(p, case, &e.full_path(), None),
-        Test::Text(Target::Parent, p) => find(p, case, &e.parent().0, None),
+        Test::Text(Target::FullPath, p) => e.full_path_matches(p, case),
+        Test::Text(Target::Parent, p) => {
+            let parent = e.parent();
+            find(p, case, &parent.display, Some(&parent.lower))
+        }
         Test::Ext(list) => {
             !e.folder() && {
                 let (_, ext) = split_ext(e.lower());
@@ -177,7 +225,7 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
         }),
         Test::DateModified(c) => c.matches(engine.mtime[slot].map(i128::from)),
         Test::Depth(c) => {
-            let depth = e.parent().2;
+            let depth = e.parent().depth;
             c.matches(i128::try_from(depth).ok())
         }
         Test::Len(c) => c.matches(i128::try_from(e.name().encode_utf16().count()).ok()),
@@ -189,5 +237,19 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
                 .map_or("", |d| d.name.as_str());
             find(p, case, name, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::joined_contains;
+
+    #[test]
+    fn joined_contains_spans_the_separator() {
+        assert!(joined_contains("c:\\users", '\\', "notes.txt", "users\\no"));
+        assert!(joined_contains("/srv", '/', "a", "/a"));
+        assert!(joined_contains("/srv", '/', "abc", "abc"));
+        assert!(!joined_contains("/srv", '/', "abc", "srvabc"));
+        assert!(joined_contains("é", '/', "ü", "é/ü"));
     }
 }

@@ -138,6 +138,8 @@ pub struct Engine {
     devices: HashMap<i64, Device>,
     mounts: HashMap<(i64, i64), String>,
     last_seq: i64,
+    /// Folder paths for path Queries, kept until the next change.
+    folders: std::sync::Mutex<Option<std::sync::Arc<eval::Folders>>>,
 }
 
 impl Engine {
@@ -159,6 +161,7 @@ impl Engine {
             devices: HashMap::new(),
             mounts: HashMap::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
+            folders: std::sync::Mutex::new(None),
         };
         catalog.for_each_entry(|row| e.upsert(&row))?;
         e.refresh_meta(catalog)?;
@@ -231,7 +234,22 @@ impl Engine {
         Ok(())
     }
 
+    /// Folder paths, built on first use after a change.
+    fn folder_paths(&self) -> std::sync::Arc<eval::Folders> {
+        let mut cached = self
+            .folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached
+            .get_or_insert_with(|| std::sync::Arc::new(eval::Folders::build(self)))
+            .clone()
+    }
+
     fn upsert(&mut self, row: &EntryRow) {
+        *self
+            .folders
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let key = (row.device.0, row.volume_id, row.local_id);
         let Some(name) = self.names.intern(&row.name, row.name_encoding) else {
             return; // more than u32::MAX distinct Names: refuse rather than corrupt
@@ -261,6 +279,10 @@ impl Engine {
     }
 
     fn remove(&mut self, key: Key) {
+        *self
+            .folders
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(&s) = self.slot_of.get(&key) {
             self.alive[s as usize] = false;
         }
@@ -286,7 +308,7 @@ impl Engine {
                     .is_some_and(|d| d.owner == o)
             })
         };
-        let folders = eval::costly(&parsed.root).then(|| eval::Folders::build(self));
+        let folders = eval::costly(&parsed.root).then(|| self.folder_paths());
         let mut hits: Vec<usize> = (0..self.key.len())
             .into_par_iter()
             .filter(|&s| {
@@ -294,7 +316,7 @@ impl Engine {
                     && owned(s)
                     && eval::eval(
                         &parsed.root,
-                        &mut eval::Entry::new(self, folders.as_ref(), s),
+                        &mut eval::Entry::new(self, folders.as_deref(), s),
                     )
             })
             .collect();
