@@ -405,3 +405,21 @@ fn lost_replies_dont_lock_a_device_out() -> Result<(), CatalogError> {
     );
     Ok(())
 }
+
+#[test]
+fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
+    let (cat, dev) = setup()?;
+    let other = cat.ensure_user("sam")?;
+    cat.register_device(other, "phone", b"pubkey-2", 1)?;
+    let all = cat.sources(None)?;
+    assert_eq!(all.len(), 2);
+    let laptop = all.iter().find(|d| d.id == dev).expect("laptop listed");
+    assert_eq!(laptop.owner, "alex");
+    assert_eq!(laptop.volumes.len(), 1);
+    let own = cat.sources(Some(other))?;
+    assert_eq!(
+        own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+        ["phone"]
+    );
+    Ok(())
+}

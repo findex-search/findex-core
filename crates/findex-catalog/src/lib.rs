@@ -10,11 +10,13 @@ mod auth;
 mod devices;
 mod read;
 mod schema;
+mod sources;
 
 pub use apply::{ApplyOutcome, ReconcileOutcome};
 pub use auth::EnrollOutcome;
 pub use devices::{Device, DeviceId, VolumeResume};
 pub use read::{ChangeRow, DeviceInfo, EntryRow};
+pub use sources::{SourceDevice, SourceVolume};
 
 use std::path::Path;
 

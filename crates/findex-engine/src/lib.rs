@@ -234,6 +234,27 @@ impl Engine {
         Ok(())
     }
 
+    /// Totals per Volume `(device, volume)` over every live Entry (for the Sources view).
+    #[must_use]
+    pub fn volume_counts(&self) -> HashMap<(i64, i64), Counts> {
+        (0..self.key.len())
+            .into_par_iter()
+            .filter(|&s| self.alive[s])
+            .fold(HashMap::new, |mut m: HashMap<(i64, i64), Counts>, s| {
+                let (d, v, _) = self.key[s];
+                let c = m.entry((d, v)).or_default();
+                *c = c.add(self.counts(s));
+                m
+            })
+            .reduce(HashMap::new, |mut a, b| {
+                for (k, c) in b {
+                    let e = a.entry(k).or_default();
+                    *e = e.add(c);
+                }
+                a
+            })
+    }
+
     /// Folder paths, built on first use after a change.
     fn folder_paths(&self) -> std::sync::Arc<eval::Folders> {
         let mut cached = self

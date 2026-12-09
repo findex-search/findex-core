@@ -281,5 +281,8 @@ fn query_syntax_end_to_end() -> Result<(), CatalogError> {
     assert_eq!(found("ww:song"), ["song.mp3", "song.mp3.txt"]);
     assert_eq!(found("count:1 ext:mp3;flac").len(), 1);
     assert!(e.search(&query("content:abc")).is_err());
+    let per_volume = e.volume_counts();
+    assert_eq!(per_volume[&(nas.0, 1)].items, 1);
+    assert_eq!(per_volume[&(pc.0, 1)].folders, 3);
     Ok(())
 }
