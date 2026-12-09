@@ -15,6 +15,8 @@ pub struct SourceVolume {
     pub mount_point: String,
     /// Last applied Batch sequence.
     pub last_seq: i64,
+    /// Hidden from search (the Entries stay).
+    pub hidden: bool,
 }
 
 /// One Device and who owns it.
@@ -62,7 +64,7 @@ impl Catalog {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -76,10 +78,56 @@ impl Catalog {
                         )
                         .into_owned(),
                         last_seq: r.get(3)?,
+                        hidden: r.get::<_, i64>(4)? != 0,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
         }
         Ok(devices)
+    }
+
+    /// Hides a Volume from search, or shows it again. Returns false when it doesn't exist.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn set_volume_hidden(
+        &self,
+        device: DeviceId,
+        volume_id: i64,
+        hidden: bool,
+    ) -> Result<bool, CatalogError> {
+        let n = self.conn.execute(
+            "UPDATE volumes SET hidden = ?3 WHERE device_id = ?1 AND volume_id = ?2",
+            params![device.0, volume_id, i64::from(hidden)],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Volumes hidden from search.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn hidden_volumes(&self) -> Result<Vec<(DeviceId, i64)>, CatalogError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT device_id, volume_id FROM volumes WHERE hidden != 0")?;
+        let rows = stmt.query_map([], |r| Ok((DeviceId(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The owning User of a Device.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn device_owner(&self, device: DeviceId) -> Result<Option<i64>, CatalogError> {
+        use rusqlite::OptionalExtension as _;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT owner_id FROM devices WHERE id = ?1",
+                params![device.0],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 }

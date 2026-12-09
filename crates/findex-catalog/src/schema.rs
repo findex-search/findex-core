@@ -93,10 +93,14 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0;
     UPDATE users SET is_admin = 1 WHERE id = (SELECT MIN(id) FROM users);
     ",
+    // v5: Volumes hidden from search (Settings → Sources); their Entries stay in the Catalog.
+    r"
+    ALTER TABLE volumes ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 4;
+pub(crate) const LATEST: u32 = 5;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

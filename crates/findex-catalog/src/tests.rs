@@ -416,6 +416,14 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
     let laptop = all.iter().find(|d| d.id == dev).expect("laptop listed");
     assert_eq!(laptop.owner, "alex");
     assert_eq!(laptop.volumes.len(), 1);
+    assert!(cat.set_volume_hidden(dev, VOL.cast_signed(), true)?);
+    assert_eq!(cat.hidden_volumes()?, [(dev, VOL.cast_signed())]);
+    assert!(
+        cat.sources(None)?
+            .iter()
+            .any(|d| d.volumes.iter().any(|v| v.hidden))
+    );
+    assert!(!cat.set_volume_hidden(dev, 999, true)?);
     let own = cat.sources(Some(other))?;
     assert_eq!(
         own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),

@@ -222,6 +222,13 @@ fn owner_filter_hides_other_users_devices() -> Result<(), CatalogError> {
     Ok(())
 }
 
+fn found_in(e: &Engine, q: &str) -> Vec<String> {
+    names(&e.search(&query(q)).expect("valid query"))
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 #[test]
 fn query_syntax_end_to_end() -> Result<(), CatalogError> {
     let mut cat = Catalog::open_in_memory()?;
@@ -281,6 +288,10 @@ fn query_syntax_end_to_end() -> Result<(), CatalogError> {
     assert_eq!(found("ww:song"), ["song.mp3", "song.mp3.txt"]);
     assert_eq!(found("count:1 ext:mp3;flac").len(), 1);
     assert!(e.search(&query("content:abc")).is_err());
+    let mut e = e;
+    cat.set_volume_hidden(nas, 1, true)?;
+    e.refresh_meta(&cat)?;
+    assert_eq!(found_in(&e, "device:nas"), Vec::<String>::new());
     let per_volume = e.volume_counts();
     assert_eq!(per_volume[&(nas.0, 1)].items, 1);
     assert_eq!(per_volume[&(pc.0, 1)].folders, 3);

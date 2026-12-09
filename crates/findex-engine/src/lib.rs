@@ -137,6 +137,8 @@ pub struct Engine {
     names: Names,
     devices: HashMap<i64, Device>,
     mounts: HashMap<(i64, i64), String>,
+    /// Volumes hidden from search (Settings → Sources).
+    hidden: std::collections::HashSet<(i64, i64)>,
     last_seq: i64,
     /// Folder paths for path Queries, kept until the next change.
     folders: std::sync::Mutex<Option<std::sync::Arc<eval::Folders>>>,
@@ -160,6 +162,7 @@ impl Engine {
             names: Names::new(),
             devices: HashMap::new(),
             mounts: HashMap::new(),
+            hidden: std::collections::HashSet::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
             folders: std::sync::Mutex::new(None),
         };
@@ -212,7 +215,16 @@ impl Engine {
         self.len() == 0
     }
 
-    fn refresh_meta(&mut self, catalog: &Catalog) -> Result<(), CatalogError> {
+    /// Re-reads Devices, Mount Points and hidden Volumes (after a Settings change).
+    ///
+    /// # Errors
+    /// Catalog errors.
+    pub fn refresh_meta(&mut self, catalog: &Catalog) -> Result<(), CatalogError> {
+        self.hidden = catalog
+            .hidden_volumes()?
+            .into_iter()
+            .map(|(d, v)| (d.0, v))
+            .collect();
         self.devices = catalog
             .devices()?
             .into_iter()
@@ -322,12 +334,12 @@ impl Engine {
                 .unwrap_or(0)
         });
         let parsed = query::parse(&q.text, now)?;
+        // The caller's Devices, minus Volumes hidden from search.
         let owned = |slot: usize| {
-            q.owner.is_none_or(|o| {
-                self.devices
-                    .get(&self.key[slot].0)
-                    .is_some_and(|d| d.owner == o)
-            })
+            let (device, volume, _) = self.key[slot];
+            !self.hidden.contains(&(device, volume))
+                && q.owner
+                    .is_none_or(|o| self.devices.get(&device).is_some_and(|d| d.owner == o))
         };
         let folders = eval::costly(&parsed.root).then(|| self.folder_paths());
         let mut hits: Vec<usize> = (0..self.key.len())
