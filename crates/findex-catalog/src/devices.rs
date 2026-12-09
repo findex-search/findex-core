@@ -149,19 +149,28 @@ impl Catalog {
         v: &VolumeAnnounce,
     ) -> Result<(), CatalogError> {
         let mount = v.mount_point.as_ref().map(|m| m.bytes.clone());
+        let roots = v
+            .index_roots
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
         self.conn.execute(
-            "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path,
+                                 index_roots)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(device_id, volume_id) DO UPDATE SET
                fingerprint = excluded.fingerprint, filesystem = excluded.filesystem,
-               mount_point = excluded.mount_point, volume_path = excluded.volume_path",
+               mount_point = excluded.mount_point, volume_path = excluded.volume_path,
+               index_roots = excluded.index_roots",
             params![
                 device.0,
                 to_i64(v.volume_id, "volume_id")?,
                 v.fingerprint,
                 v.filesystem,
                 mount,
-                Some(v.volume_path.as_str()).filter(|p| !p.is_empty())
+                Some(v.volume_path.as_str()).filter(|p| !p.is_empty()),
+                Some(roots).filter(|r| !r.is_empty())
             ],
         )?;
         Ok(())

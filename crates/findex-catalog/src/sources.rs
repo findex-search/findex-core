@@ -19,6 +19,9 @@ pub struct SourceVolume {
     pub hidden: bool,
     /// Windows volume GUID path (`\\?\Volume{GUID}\`), when reported.
     pub volume_path: Option<String>,
+    /// The folders the Agent indexes on this Volume (e.g. `/storage/0F57-08D8` under the Mount
+    /// Point `/storage`).
+    pub index_roots: Vec<String>,
 }
 
 /// One Device and who owns it.
@@ -66,7 +69,7 @@ impl Catalog {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -82,6 +85,10 @@ impl Catalog {
                         last_seq: r.get(3)?,
                         hidden: r.get::<_, i64>(4)? != 0,
                         volume_path: r.get::<_, Option<String>>(5)?.filter(|p| !p.is_empty()),
+                        index_roots: r
+                            .get::<_, Option<String>>(6)?
+                            .map(|s| s.lines().map(str::to_owned).collect())
+                            .unwrap_or_default(),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

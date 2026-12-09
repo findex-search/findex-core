@@ -424,6 +424,23 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
             .any(|d| d.volumes.iter().any(|v| v.hidden))
     );
     assert!(!cat.set_volume_hidden(dev, 999, true)?);
+    // The Index Roots announced are listed, so an SD card shows as itself, not its Mount Point.
+    let root = |p: &str| RawName {
+        bytes: p.as_bytes().to_vec(),
+        encoding: NameEncoding::Utf8.into(),
+    };
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            mount_point: Some(root("/storage")),
+            index_roots: vec![root("/storage/0F57-08D8")],
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    let listed = cat.sources(None)?;
+    let vol = &listed.iter().find(|d| d.id == dev).expect("listed").volumes[0];
+    assert_eq!(vol.index_roots, ["/storage/0F57-08D8"]);
     let own = cat.sources(Some(other))?;
     assert_eq!(
         own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),

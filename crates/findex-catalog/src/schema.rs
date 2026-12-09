@@ -101,10 +101,14 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE volumes ADD COLUMN volume_path TEXT;
     ",
+    // v7: the Index Roots an Agent syncs on each Volume (one per line), for display in Sources.
+    r"
+    ALTER TABLE volumes ADD COLUMN index_roots TEXT;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 6;
+pub(crate) const LATEST: u32 = 7;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
