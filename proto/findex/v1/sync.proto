@@ -119,6 +119,9 @@ message VolumeAnnounce {
   string access_tier = 7;
   // False for removable media that may be absent.
   bool fixed = 8;
+  // Windows: the volume GUID path, e.g. `\\?\Volume{0b0e9a0c-...}\`; stays the same when the
+  // drive letter changes. Empty elsewhere.
+  string volume_path = 9;
 }
 
 // Sent instead of a Hello by a Device that isn't enrolled yet. `secret` comes from the one-time
@@ -237,6 +240,9 @@ message TransferRequest {
   // The Agent refuses if the File changed since indexing (size or mtime differ).
   optional uint64 expected_size = 6;
   optional int64 expected_date_modified_ns = 7;
+  // The File's full path as the Catalog shows it. Only a hint: the Agent opens it only inside an
+  // Index Root, without following links, and only if its identity equals `local_id`.
+  string path_hint = 8;
 }
 
 message TransferData {

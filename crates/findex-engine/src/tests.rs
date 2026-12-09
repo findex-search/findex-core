@@ -91,12 +91,15 @@ fn loads_searches_and_builds_display_paths() -> Result<(), CatalogError> {
         r.hits[0],
         Hit {
             device_id: pc.0,
+            volume_id: 1,
+            local_id: 3,
             device: "pc".into(),
             parent_path: "C:\\Users\\alex".into(),
             name: "Notes.txt".into(),
             folder: false,
             size: Some(10),
             mtime_ns: None,
+            volume_parent_path: None,
         }
     );
     assert_eq!(
@@ -295,5 +298,49 @@ fn query_syntax_end_to_end() -> Result<(), CatalogError> {
     let per_volume = e.volume_counts();
     assert_eq!(per_volume[&(nas.0, 1)].items, 1);
     assert_eq!(per_volume[&(pc.0, 1)].folders, 3);
+    Ok(())
+}
+
+#[test]
+fn volume_guid_paths_show_and_match() -> Result<(), CatalogError> {
+    const GUID: &str = "\\\\?\\Volume{0b0e9a0c-1111-2222-3333-444455556666}\\";
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    cat.announce_volume(
+        pc,
+        &VolumeAnnounce {
+            volume_id: 1,
+            mount_point: Some(RawName {
+                bytes: b"C:\\".to_vec(),
+                encoding: NameEncoding::Utf8.into(),
+            }),
+            volume_path: GUID.into(),
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    cat.apply_batch(
+        pc,
+        &batch(
+            1,
+            vec![
+                rec(1, 0, "Users", EntryKind::Folder, 0),
+                rec(2, 1, "Notes.txt", EntryKind::File, 10),
+            ],
+        ),
+    )?;
+    let e = Engine::load(&cat)?;
+    let r = e.search(&query("notes")).expect("valid query");
+    assert_eq!(
+        r.hits[0].volume_parent_path.as_deref(),
+        Some("\\\\?\\Volume{0b0e9a0c-1111-2222-3333-444455556666}\\Users")
+    );
+    // Written in GUID form (any case), a path finds the same Entry.
+    let by_guid = query("\"\\\\?\\volume{0B0E9A0C-1111-2222-3333-444455556666}\\users\\\" notes");
+    assert_eq!(
+        names(&e.search(&by_guid).expect("valid query")),
+        ["Notes.txt"]
+    );
+    assert_eq!(e.get(pc.0, 1, 2).map(|h| h.name), Some("Notes.txt".into()));
+    assert!(e.get(pc.0, 1, 99).is_none());
     Ok(())
 }

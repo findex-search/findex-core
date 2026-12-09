@@ -97,10 +97,14 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE volumes ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
     ",
+    // v6: Windows volume GUID paths (`\\?\Volume{GUID}\`), a second path form for Entries.
+    r"
+    ALTER TABLE volumes ADD COLUMN volume_path TEXT;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 5;
+pub(crate) const LATEST: u32 = 6;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

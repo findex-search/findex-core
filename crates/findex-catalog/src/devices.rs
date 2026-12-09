@@ -150,17 +150,18 @@ impl Catalog {
     ) -> Result<(), CatalogError> {
         let mount = v.mount_point.as_ref().map(|m| m.bytes.clone());
         self.conn.execute(
-            "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(device_id, volume_id) DO UPDATE SET
                fingerprint = excluded.fingerprint, filesystem = excluded.filesystem,
-               mount_point = excluded.mount_point",
+               mount_point = excluded.mount_point, volume_path = excluded.volume_path",
             params![
                 device.0,
                 to_i64(v.volume_id, "volume_id")?,
                 v.fingerprint,
                 v.filesystem,
-                mount
+                mount,
+                Some(v.volume_path.as_str()).filter(|p| !p.is_empty())
             ],
         )?;
         Ok(())

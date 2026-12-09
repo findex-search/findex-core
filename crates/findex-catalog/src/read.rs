@@ -147,17 +147,31 @@ impl Catalog {
     ///
     /// # Errors
     /// SQLite errors.
-    pub fn mount_points(&self) -> Result<Vec<(DeviceId, i64, Vec<u8>)>, CatalogError> {
+    pub fn mount_points(&self) -> Result<Vec<MountPoint>, CatalogError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT device_id, volume_id, mount_point FROM volumes")?;
+            .prepare("SELECT device_id, volume_id, mount_point, volume_path FROM volumes")?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                DeviceId(r.get(0)?),
-                r.get(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
-            ))
+            Ok(MountPoint {
+                device: DeviceId(r.get(0)?),
+                volume_id: r.get(1)?,
+                mount_point: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+                volume_path: r.get::<_, Option<String>>(3)?.filter(|p| !p.is_empty()),
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// Where a Volume is mounted, for display paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountPoint {
+    /// Device.
+    pub device: DeviceId,
+    /// Agent-assigned Volume id.
+    pub volume_id: i64,
+    /// Mount Point bytes as announced.
+    pub mount_point: Vec<u8>,
+    /// Windows volume GUID path (`\\?\Volume{GUID}\`), when the Agent reported one.
+    pub volume_path: Option<String>,
 }

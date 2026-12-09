@@ -17,6 +17,8 @@ pub struct SourceVolume {
     pub last_seq: i64,
     /// Hidden from search (the Entries stay).
     pub hidden: bool,
+    /// Windows volume GUID path (`\\?\Volume{GUID}\`), when reported.
+    pub volume_path: Option<String>,
 }
 
 /// One Device and who owns it.
@@ -64,7 +66,7 @@ impl Catalog {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq, hidden FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -79,6 +81,7 @@ impl Catalog {
                         .into_owned(),
                         last_seq: r.get(3)?,
                         hidden: r.get::<_, i64>(4)? != 0,
+                        volume_path: r.get::<_, Option<String>>(5)?.filter(|p| !p.is_empty()),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

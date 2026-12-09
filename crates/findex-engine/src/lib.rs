@@ -12,7 +12,7 @@ mod values;
 
 use std::collections::HashMap;
 
-use findex_catalog::{Catalog, CatalogError, DeviceId, EntryRow};
+use findex_catalog::{Catalog, CatalogError, EntryRow};
 use rayon::prelude::*;
 
 use names::Names;
@@ -72,6 +72,10 @@ pub struct Query {
 pub struct Hit {
     /// Catalog id of the Device.
     pub device_id: i64,
+    /// Agent-assigned Volume id; with `device_id` and `local_id` it names the Entry.
+    pub volume_id: i64,
+    /// Agent-assigned id of the Entry on its Volume (inode, NTFS file id, …).
+    pub local_id: i64,
     /// Device name.
     pub device: String,
     /// Mount Point joined with the Parent Path.
@@ -84,6 +88,8 @@ pub struct Hit {
     pub size: Option<i64>,
     /// Modification time, Unix ns, when known.
     pub mtime_ns: Option<i64>,
+    /// The parent path in volume GUID form (`\\?\Volume{GUID}\folder`), when the Volume has one.
+    pub volume_parent_path: Option<String>,
 }
 
 /// Item, Folder and size totals over a set of Entries (for a status bar).
@@ -137,6 +143,8 @@ pub struct Engine {
     names: Names,
     devices: HashMap<i64, Device>,
     mounts: HashMap<(i64, i64), String>,
+    /// Windows volume GUID paths per Volume (`\\?\Volume{GUID}\`).
+    volume_paths: HashMap<(i64, i64), String>,
     /// Volumes hidden from search (Settings → Sources).
     hidden: std::collections::HashSet<(i64, i64)>,
     last_seq: i64,
@@ -162,6 +170,7 @@ impl Engine {
             names: Names::new(),
             devices: HashMap::new(),
             mounts: HashMap::new(),
+            volume_paths: HashMap::new(),
             hidden: std::collections::HashSet::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
             folders: std::sync::Mutex::new(None),
@@ -238,10 +247,17 @@ impl Engine {
                 )
             })
             .collect();
-        self.mounts = catalog
-            .mount_points()?
+        let mounts = catalog.mount_points()?;
+        self.volume_paths = mounts
+            .iter()
+            .filter_map(|m| Some(((m.device.0, m.volume_id), m.volume_path.clone()?)))
+            .collect();
+        self.mounts = mounts
             .into_iter()
-            .map(|(DeviceId(d), v, m)| ((d, v), String::from_utf8_lossy(&m).into_owned()))
+            .map(|m| {
+                let path = String::from_utf8_lossy(&m.mount_point).into_owned();
+                ((m.device.0, m.volume_id), path)
+            })
             .collect();
         Ok(())
     }
@@ -333,7 +349,7 @@ impl Engine {
                 .and_then(|d| i64::try_from(d.as_nanos()).ok())
                 .unwrap_or(0)
         });
-        let parsed = query::parse(&q.text, now)?;
+        let parsed = query::parse(&self.volume_paths_to_mounts(&q.text), now)?;
         // The caller's Devices, minus Volumes hidden from search.
         let owned = |slot: usize| {
             let (device, volume, _) = self.key[slot];
@@ -449,11 +465,43 @@ impl Engine {
         (path, sep, depth)
     }
 
+    /// Rewrites volume GUID paths (`\\?\Volume{GUID}\…`) in a Query to the Volume's Mount Point,
+    /// so a path written in either form matches. Unknown GUIDs stay as they are (and match nothing).
+    fn volume_paths_to_mounts(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for (key, guid) in &self.volume_paths {
+            let Some(mount) = self.mounts.get(key) else {
+                continue;
+            };
+            let guid = guid.trim_end_matches('\\');
+            let mount = mount.trim_end_matches(['/', '\\']);
+            while let Some(at) = out.to_ascii_lowercase().find(&guid.to_ascii_lowercase()) {
+                out.replace_range(at..at + guid.len(), mount);
+            }
+        }
+        out
+    }
+
+    /// The Entry `(device, volume, local_id)`, if it is live (for opening it).
+    #[must_use]
+    pub fn get(&self, device: i64, volume: i64, local_id: i64) -> Option<Hit> {
+        let slot = *self.slot_of.get(&(device, volume, local_id))? as usize;
+        self.alive[slot].then(|| self.hit(slot))
+    }
+
     fn hit(&self, slot: usize) -> Hit {
-        let device = self.key[slot].0;
+        let (device, volume, local_id) = self.key[slot];
         let (path, _, _) = self.parent_path(slot);
+        let volume_parent_path = self.volume_paths.get(&(device, volume)).and_then(|guid| {
+            let mount = self.mounts.get(&(device, volume))?;
+            let rest = path.get(mount.trim_end_matches(['/', '\\']).len()..)?;
+            Some(format!("{}{}", guid.trim_end_matches('\\'), rest))
+        });
         Hit {
             device_id: device,
+            volume_id: volume,
+            local_id,
+            volume_parent_path,
             device: self
                 .devices
                 .get(&device)
