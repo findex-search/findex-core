@@ -105,10 +105,14 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE volumes ADD COLUMN index_roots TEXT;
     ",
+    // v8: disk details from the Agent (encoded findex.v1.DiskInfo), for Sources.
+    r"
+    ALTER TABLE volumes ADD COLUMN disk_info BLOB;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 7;
+pub(crate) const LATEST: u32 = 8;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

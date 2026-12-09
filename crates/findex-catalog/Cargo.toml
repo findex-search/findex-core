@@ -12,5 +12,6 @@ workspace = true
 
 [dependencies]
 findex-proto = { version = "0.0.0", path = "../findex-proto" }
+prost = "0.14.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 thiserror = "2.0.21"

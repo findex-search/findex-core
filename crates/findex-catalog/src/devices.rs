@@ -157,12 +157,14 @@ impl Catalog {
             .join("\n");
         self.conn.execute(
             "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path,
-                                 index_roots)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                 index_roots, disk_info)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(device_id, volume_id) DO UPDATE SET
                fingerprint = excluded.fingerprint, filesystem = excluded.filesystem,
                mount_point = excluded.mount_point, volume_path = excluded.volume_path,
-               index_roots = excluded.index_roots",
+               index_roots = excluded.index_roots,
+               -- An Agent that doesn't report disk details keeps the last ones.
+               disk_info = COALESCE(excluded.disk_info, disk_info)",
             params![
                 device.0,
                 to_i64(v.volume_id, "volume_id")?,
@@ -170,7 +172,8 @@ impl Catalog {
                 v.filesystem,
                 mount,
                 Some(v.volume_path.as_str()).filter(|p| !p.is_empty()),
-                Some(roots).filter(|r| !r.is_empty())
+                Some(roots).filter(|r| !r.is_empty()),
+                v.disk.as_ref().map(prost::Message::encode_to_vec)
             ],
         )?;
         Ok(())

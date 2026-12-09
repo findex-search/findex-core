@@ -22,6 +22,8 @@ pub struct SourceVolume {
     /// The folders the Agent indexes on this Volume (e.g. `/storage/0F57-08D8` under the Mount
     /// Point `/storage`).
     pub index_roots: Vec<String>,
+    /// Capacity and hardware as last reported by the Agent.
+    pub disk: Option<findex_proto::v1::DiskInfo>,
 }
 
 /// One Device and who owns it.
@@ -69,7 +71,7 @@ impl Catalog {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots, disk_info FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -89,6 +91,9 @@ impl Catalog {
                             .get::<_, Option<String>>(6)?
                             .map(|s| s.lines().map(str::to_owned).collect())
                             .unwrap_or_default(),
+                        disk: r
+                            .get::<_, Option<Vec<u8>>>(7)?
+                            .and_then(|b| prost::Message::decode(b.as_slice()).ok()),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

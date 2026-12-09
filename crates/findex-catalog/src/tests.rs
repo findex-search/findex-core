@@ -435,12 +435,20 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
             volume_id: VOL,
             mount_point: Some(root("/storage")),
             index_roots: vec![root("/storage/0F57-08D8")],
+            disk: Some(findex_proto::v1::DiskInfo {
+                label: "LENOVO TAB".into(),
+                total_bytes: 64_000_000_000,
+                free_bytes: 10_000_000_000,
+                bus: "sd".into(),
+                ..Default::default()
+            }),
             ..VolumeAnnounce::default()
         },
     )?;
     let listed = cat.sources(None)?;
     let vol = &listed.iter().find(|d| d.id == dev).expect("listed").volumes[0];
     assert_eq!(vol.index_roots, ["/storage/0F57-08D8"]);
+    assert_eq!(vol.disk.as_ref().map(|d| d.bus.as_str()), Some("sd"));
     let own = cat.sources(Some(other))?;
     assert_eq!(
         own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),

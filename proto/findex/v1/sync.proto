@@ -122,6 +122,36 @@ message VolumeAnnounce {
   // Windows: the volume GUID path, e.g. `\\?\Volume{0b0e9a0c-...}\`; stays the same when the
   // drive letter changes. Empty elsewhere.
   string volume_path = 9;
+  // What the Agent knows about the Volume and the disk under it (Settings → Sources). Every
+  // field is best effort: an Agent leaves out what its platform can't see.
+  DiskInfo disk = 10;
+}
+
+// Capacity and hardware of a Volume and its disk.
+message DiskInfo {
+  // Volume label ("Data", "LENOVO TAB").
+  string label = 1;
+  // Size and free space of the filesystem, in bytes (0 = unknown).
+  uint64 total_bytes = 2;
+  uint64 free_bytes = 3;
+  // The disk: model and serial number (the Server shows serials to admins only).
+  string model = 4;
+  string serial = 5;
+  // How it's attached: "sata", "nvme", "usb", "sd", "emmc", "ufs", "scsi", "virtual", "network".
+  string bus = 6;
+  // USB link speed in Mbit/s (480 = USB 2, 5000 = USB 3.0 …), 0 when not USB or unknown.
+  uint32 usb_speed_mbps = 7;
+  // Where it's plugged in, as the OS names it ("ata3", "usb2-1.4", "nvme0").
+  string port = 8;
+  bool removable = 9;
+  // Rotational disk (HDD) vs solid state; unset when unknown.
+  optional bool rotational = 10;
+  // SMART overall assessment: "ok", "failing", or empty when unknown.
+  string health = 11;
+  // Disk temperature in °C, when known.
+  optional int32 temperature_c = 12;
+  // The device node ("/dev/sda1", "\\.\PhysicalDrive0").
+  string device = 13;
 }
 
 // Sent instead of a Hello by a Device that isn't enrolled yet. `secret` comes from the one-time

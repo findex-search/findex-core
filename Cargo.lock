@@ -279,6 +279,7 @@ name = "findex-catalog"
 version = "0.0.0"
 dependencies = [
  "findex-proto",
+ "prost",
  "rusqlite",
  "thiserror",
 ]
