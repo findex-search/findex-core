@@ -152,6 +152,15 @@ message DiskInfo {
   optional int32 temperature_c = 12;
   // The device node ("/dev/sda1", "\\.\PhysicalDrive0").
   string device = 13;
+  // SMART counters, when the Agent can read them (smartctl, or the OS).
+  optional uint64 power_on_hours = 14;
+  optional uint64 power_cycles = 15;
+  // SSD wear: percentage of rated endurance used (NVMe "percentage used"), 0-100+.
+  optional uint32 wear_percent = 16;
+  // Reallocated (HDD) or media error (NVMe) count; non-zero is worth a look.
+  optional uint64 bad_sectors = 17;
+  // Firmware revision of the disk.
+  string firmware = 18;
 }
 
 // Sent instead of a Hello by a Device that isn't enrolled yet. `secret` comes from the one-time

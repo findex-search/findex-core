@@ -130,3 +130,12 @@ pub(crate) fn to_i64(v: u64, what: &'static str) -> Result<i64, CatalogError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Now, Unix ns (0 if the clock is before 1970).
+pub(crate) fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}

@@ -86,8 +86,9 @@ impl Catalog {
             }
         }
         tx.execute(
-            "UPDATE volumes SET cursor = ?3, last_seq = ?4 WHERE device_id = ?1 AND volume_id = ?2",
-            params![device.0, volume, batch.cursor, seq],
+            "UPDATE volumes SET cursor = ?3, last_seq = ?4, last_synced_ns = ?5
+             WHERE device_id = ?1 AND volume_id = ?2",
+            params![device.0, volume, batch.cursor, seq, crate::now_ns()],
         )?;
         let last: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
             r.get(0)

@@ -109,10 +109,14 @@ const MIGRATIONS: &[&str] = &[
     r"
     ALTER TABLE volumes ADD COLUMN disk_info BLOB;
     ",
+    // v9: when the Server last applied a Batch for the Volume (Sources: "Last synced").
+    r"
+    ALTER TABLE volumes ADD COLUMN last_synced_ns INTEGER;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 8;
+pub(crate) const LATEST: u32 = 9;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

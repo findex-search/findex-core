@@ -87,6 +87,8 @@ fn applies_in_order_and_records_cursor() -> Result<(), CatalogError> {
             last_seq: 1
         }]
     );
+    let synced = cat.sources(None)?[0].volumes[0].last_synced_ns;
+    assert!(synced.is_some_and(|t| t > 0), "{synced:?}");
     Ok(())
 }
 
@@ -449,6 +451,7 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
     let vol = &listed.iter().find(|d| d.id == dev).expect("listed").volumes[0];
     assert_eq!(vol.index_roots, ["/storage/0F57-08D8"]);
     assert_eq!(vol.disk.as_ref().map(|d| d.bus.as_str()), Some("sd"));
+    assert_eq!(vol.last_synced_ns, None);
     let own = cat.sources(Some(other))?;
     assert_eq!(
         own.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
