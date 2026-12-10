@@ -9,6 +9,7 @@ mod eval;
 mod memo;
 mod names;
 mod query;
+mod rank;
 mod tree;
 mod values;
 
@@ -280,6 +281,8 @@ pub struct Engine {
     folders: Stale<eval::Folders>,
     /// Children lists and Name counts for `child:`/`empty:`/`dupe:`, kept until the next change.
     tree: Stale<tree::Tree>,
+    /// Name order as numbers for sorting by Name.
+    rank: Stale<rank::NameRank>,
 }
 
 impl Engine {
@@ -309,6 +312,7 @@ impl Engine {
             folders: Stale::default(),
             indexed: std::sync::Mutex::new(HashMap::new()),
             tree: Stale::default(),
+            rank: Stale::default(),
         };
         catalog.for_each_entry(|row| e.upsert(&row))?;
         e.refresh_meta(catalog)?;
@@ -447,6 +451,7 @@ impl Engine {
     fn upsert(&mut self, row: &EntryRow) {
         self.folders.touch();
         self.tree.touch();
+        self.rank.touch();
         let key = (row.device.0, row.volume_id, row.local_id);
         let Some(name) = self.names.intern(&row.name, row.name_encoding) else {
             return; // more than u32::MAX distinct Names: refuse rather than corrupt
@@ -539,14 +544,17 @@ impl Engine {
                     )
             })
             .collect();
+        let rank = matches!(q.sort, Sort::Name)
+            .then(|| self.rank.get(|| rank::NameRank::build(&self.names)));
         let cmp = |a: &usize, b: &usize| {
-            let o = match q.sort {
-                Sort::Name => self
+            let o = match (q.sort, &rank) {
+                (Sort::Name, Some(r)) => r.cmp(&self.names, self.name[*a], self.name[*b]),
+                (Sort::Name, None) => self
                     .names
                     .lower(self.name[*a])
                     .cmp(self.names.lower(self.name[*b])),
-                Sort::Size => self.size[*a].cmp(&self.size[*b]),
-                Sort::DateModified => self.mtime[*a].cmp(&self.mtime[*b]),
+                (Sort::Size, _) => self.size[*a].cmp(&self.size[*b]),
+                (Sort::DateModified, _) => self.mtime[*a].cmp(&self.mtime[*b]),
             };
             let o = if q.descending { o.reverse() } else { o };
             o.then(a.cmp(b))

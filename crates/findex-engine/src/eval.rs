@@ -30,6 +30,8 @@ impl FolderPath {
 /// parent path with one lookup instead of walking its parents.
 pub(crate) struct Folders {
     paths: Vec<Option<FolderPath>>,
+    /// Each Entry's parent slot (`u32::MAX`: none indexed), so lookups skip the key hash map.
+    parent_of: Vec<u32>,
 }
 
 impl Folders {
@@ -50,7 +52,18 @@ impl Folders {
                 })
             })
             .collect();
-        Self { paths }
+        let parent_of = (0..engine.key.len())
+            .into_par_iter()
+            .map(|s| {
+                let (device, volume, _) = engine.key[s];
+                engine
+                    .slot_of
+                    .get(&(device, volume, engine.parent[s]))
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        Self { paths, parent_of }
     }
 }
 
@@ -98,9 +111,8 @@ impl<'a> Entry<'a> {
     fn parent(&mut self) -> &FolderPath {
         let (engine, slot, folders) = (self.engine, self.slot, self.folders);
         self.parent.get_or_insert_with(|| {
-            let (device, volume, _) = engine.key[slot];
             let cached = folders.and_then(|f| {
-                let p = *engine.slot_of.get(&(device, volume, engine.parent[slot]))?;
+                let p = *f.parent_of.get(slot)?;
                 f.paths.get(p as usize)?.as_ref()
             });
             cached.map_or_else(
