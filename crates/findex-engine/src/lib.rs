@@ -90,6 +90,37 @@ impl<T> Stale<T> {
     }
 }
 
+/// The `n` smallest of `items` by `cmp`, in no particular order. Large inputs are cut down in
+/// parallel chunks first (each keeps its own `n` smallest), then once more.
+fn first_n<T: Copy + Send + Sync>(
+    mut items: Vec<T>,
+    n: usize,
+    cmp: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync),
+) -> Vec<T> {
+    const CHUNK: usize = 1 << 16;
+    if n == 0 {
+        return Vec::new();
+    }
+    if n >= items.len() {
+        return items;
+    }
+    if items.len() > 4 * CHUNK && n < CHUNK / 4 {
+        items = items
+            .par_chunks_mut(CHUNK)
+            .flat_map_iter(|c: &mut [T]| {
+                if n < c.len() {
+                    c.select_nth_unstable_by(n - 1, cmp);
+                }
+                let keep = n.min(c.len());
+                c[..keep].to_vec()
+            })
+            .collect();
+    }
+    items.select_nth_unstable_by(n - 1, cmp);
+    items.truncate(n);
+    items
+}
+
 /// Sort orders of [`Query`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -563,16 +594,9 @@ impl Engine {
         if let Some(limit) = parsed.limit
             && limit < hits.len()
         {
-            if limit > 0 {
-                hits.select_nth_unstable_by(limit - 1, cmp);
-            }
-            hits.truncate(limit);
+            hits = first_n(hits, limit, &cmp);
         }
         let total = hits.len();
-        let matched = hits
-            .par_iter()
-            .map(|&s| self.counts(s))
-            .reduce(Counts::default, Counts::add);
         // Everything the caller can search: the same for every Query until the index changes.
         let cached = self
             .indexed
@@ -590,12 +614,19 @@ impl Engine {
             }
             c
         });
+        // An empty Query matches everything the caller can search: its totals are `indexed`.
+        let everything =
+            matches!(&parsed.root, query::Node::And(v) if v.is_empty()) && parsed.limit.is_none();
+        let matched = if everything {
+            indexed
+        } else {
+            hits.par_iter()
+                .map(|&s| self.counts(s))
+                .reduce(Counts::default, Counts::add)
+        };
         let want = q.offset.saturating_add(q.count.min(1000)).min(total);
-        if want > 0 && want < hits.len() {
-            hits.select_nth_unstable_by(want - 1, cmp);
-            hits.truncate(want);
-        }
-        hits.sort_unstable_by(cmp);
+        hits = first_n(hits, want, &cmp);
+        hits.par_sort_unstable_by(cmp);
         Ok(SearchResult {
             total,
             matched,

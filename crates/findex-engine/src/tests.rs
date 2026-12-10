@@ -382,3 +382,11 @@ fn child_empty_and_dupe_filters() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(run("dupe: !a")?, Vec::<String>::new());
     Ok(())
 }
+
+#[test]
+fn first_n_over_parallel_chunks_keeps_the_smallest() {
+    let items: Vec<usize> = (0..400_000).map(|i| (i * 7_919) % 400_000).collect();
+    let mut got = super::first_n(items, 1000, &|a: &usize, b: &usize| b.cmp(a));
+    got.sort_unstable();
+    assert_eq!(got, (399_000..400_000).collect::<Vec<_>>());
+}
