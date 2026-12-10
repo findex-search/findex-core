@@ -72,7 +72,11 @@ impl Tree {
     }
 
     pub(crate) fn children(&self, slot: usize) -> &[u32] {
-        &self.children[self.start[slot] as usize..self.start[slot + 1] as usize]
+        // A tree built before `slot` existed (see `Stale`) has no children for it.
+        match (self.start.get(slot), self.start.get(slot + 1)) {
+            (Some(&a), Some(&b)) => self.children.get(a as usize..b as usize).unwrap_or(&[]),
+            _ => &[],
+        }
     }
 
     /// (Files, Folders) directly inside `slot`.

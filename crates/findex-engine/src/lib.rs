@@ -36,6 +36,59 @@ const MAX_DEPTH: usize = 4096;
 
 type Key = (i64, i64, i64);
 
+/// How long a structure built from the index (folder paths, the folder tree) may be used after
+/// the index changed. Building them takes seconds at millions of Entries, and a syncing Device
+/// changes the index every few seconds; results that need them may miss the last minute.
+#[cfg(not(test))]
+const STALE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// Tests check results right after changes.
+#[cfg(test)]
+const STALE_FOR: std::time::Duration = std::time::Duration::ZERO;
+
+/// A structure built from the index on demand, rebuilt once it is out of date for [`STALE_FOR`].
+struct Stale<T> {
+    inner: std::sync::Mutex<Option<(std::sync::Arc<T>, Option<std::time::Instant>)>>,
+}
+
+impl<T> Default for Stale<T> {
+    fn default() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<T> Stale<T> {
+    /// Marks it out of date (the index changed); the clock starts at the first change.
+    fn touch(&mut self) {
+        let inner = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, dirty)) = inner {
+            dirty.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    /// The current one, rebuilt with `build` when missing or out of date for too long.
+    fn get(&self, build: impl FnOnce() -> T) -> std::sync::Arc<T> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*inner {
+            Some((v, None)) => return std::sync::Arc::clone(v),
+            Some((v, Some(since))) if since.elapsed() < STALE_FOR => {
+                return std::sync::Arc::clone(v);
+            }
+            _ => {}
+        }
+        let v = std::sync::Arc::new(build());
+        *inner = Some((std::sync::Arc::clone(&v), None));
+        v
+    }
+}
+
 /// Sort orders of [`Query`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -201,6 +254,11 @@ impl Pending {
 /// The in-RAM index.
 pub struct Engine {
     slot_of: HashMap<Key, u32>,
+    /// Per slot: index into `vols`, so per-Volume checks are array lookups, not hash lookups.
+    vol: Vec<u32>,
+    /// `(device, volume)` per Volume index, and the reverse map.
+    vols: Vec<(i64, i64)>,
+    vol_of: HashMap<(i64, i64), u32>,
     key: Vec<Key>,
     parent: Vec<i64>,
     name: Vec<u32>,
@@ -219,9 +277,9 @@ pub struct Engine {
     /// Totals of everything searchable, per owner (`None`: all), kept until the next change.
     indexed: std::sync::Mutex<HashMap<Option<i64>, Counts>>,
     /// Folder paths for path Queries, kept until the next change.
-    folders: std::sync::Mutex<Option<std::sync::Arc<eval::Folders>>>,
+    folders: Stale<eval::Folders>,
     /// Children lists and Name counts for `child:`/`empty:`/`dupe:`, kept until the next change.
-    tree: std::sync::Mutex<Option<std::sync::Arc<tree::Tree>>>,
+    tree: Stale<tree::Tree>,
 }
 
 impl Engine {
@@ -232,6 +290,9 @@ impl Engine {
     pub fn load(catalog: &Catalog) -> Result<Self, CatalogError> {
         let mut e = Self {
             slot_of: HashMap::new(),
+            vol: Vec::new(),
+            vols: Vec::new(),
+            vol_of: HashMap::new(),
             key: Vec::new(),
             parent: Vec::new(),
             name: Vec::new(),
@@ -245,9 +306,9 @@ impl Engine {
             volume_paths: HashMap::new(),
             hidden: std::collections::HashSet::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
-            folders: std::sync::Mutex::new(None),
+            folders: Stale::default(),
             indexed: std::sync::Mutex::new(HashMap::new()),
-            tree: std::sync::Mutex::new(None),
+            tree: Stale::default(),
         };
         catalog.for_each_entry(|row| e.upsert(&row))?;
         e.refresh_meta(catalog)?;
@@ -375,35 +436,17 @@ impl Engine {
 
     /// Folder paths, built on first use after a change.
     fn folder_paths(&self) -> std::sync::Arc<eval::Folders> {
-        let mut cached = self
-            .folders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cached
-            .get_or_insert_with(|| std::sync::Arc::new(eval::Folders::build(self)))
-            .clone()
+        self.folders.get(|| eval::Folders::build(self))
     }
 
     /// Children lists, built on first use after a change.
     fn tree(&self) -> std::sync::Arc<tree::Tree> {
-        let mut cached = self
-            .tree
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cached
-            .get_or_insert_with(|| std::sync::Arc::new(tree::Tree::build(self)))
-            .clone()
+        self.tree.get(|| tree::Tree::build(self))
     }
 
     fn upsert(&mut self, row: &EntryRow) {
-        *self
-            .folders
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .tree
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.folders.touch();
+        self.tree.touch();
         let key = (row.device.0, row.volume_id, row.local_id);
         let Some(name) = self.names.intern(&row.name, row.name_encoding) else {
             return; // more than u32::MAX distinct Names: refuse rather than corrupt
@@ -415,6 +458,12 @@ impl Engine {
                 return;
             };
             self.slot_of.insert(key, s);
+            let next = u32::try_from(self.vols.len()).unwrap_or(u32::MAX);
+            let v = *self.vol_of.entry((key.0, key.1)).or_insert(next);
+            if v == next {
+                self.vols.push((key.0, key.1));
+            }
+            self.vol.push(v);
             self.key.push(key);
             self.parent.push(0);
             self.name.push(0);
@@ -433,14 +482,8 @@ impl Engine {
     }
 
     fn remove(&mut self, key: Key) {
-        *self
-            .folders
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .tree
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.folders.touch();
+        self.tree.touch();
         if let Some(&s) = self.slot_of.get(&key) {
             self.alive[s as usize] = false;
         }
@@ -461,11 +504,21 @@ impl Engine {
         let mut parsed = query::parse(&self.volume_paths_to_mounts(&q.text), now)?;
         let memo = memo::compile(&mut parsed.root, &self.names);
         // The caller's Devices, minus Volumes hidden from search.
+        // Per Volume, once per Query: searchable by the caller (its Devices, not hidden).
+        let allowed: Vec<bool> = self
+            .vols
+            .iter()
+            .map(|&(device, volume)| {
+                !self.hidden.contains(&(device, volume))
+                    && q.owner
+                        .is_none_or(|o| self.devices.get(&device).is_some_and(|d| d.owner == o))
+            })
+            .collect();
         let owned = |slot: usize| {
-            let (device, volume, _) = self.key[slot];
-            !self.hidden.contains(&(device, volume))
-                && q.owner
-                    .is_none_or(|o| self.devices.get(&device).is_some_and(|d| d.owner == o))
+            allowed
+                .get(self.vol[slot] as usize)
+                .copied()
+                .unwrap_or(false)
         };
         let folders = eval::costly(&parsed.root).then(|| self.folder_paths());
         let tree = eval::needs_tree(&parsed.root).then(|| self.tree());
