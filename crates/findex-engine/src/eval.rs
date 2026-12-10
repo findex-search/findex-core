@@ -57,6 +57,7 @@ impl Folders {
 /// Per-Entry values computed on first use.
 pub(crate) struct Entry<'a> {
     engine: &'a Engine,
+    memo: Option<&'a crate::memo::NameMemo>,
     folders: Option<&'a Folders>,
     tree: Option<&'a crate::tree::Tree>,
     slot: usize,
@@ -66,12 +67,14 @@ pub(crate) struct Entry<'a> {
 impl<'a> Entry<'a> {
     pub(crate) fn new(
         engine: &'a Engine,
+        memo: Option<&'a crate::memo::NameMemo>,
         folders: Option<&'a Folders>,
         tree: Option<&'a crate::tree::Tree>,
         slot: usize,
     ) -> Self {
         Self {
             engine,
+            memo,
             folders,
             tree,
             slot,
@@ -148,7 +151,7 @@ fn joined_contains(a: &str, sep: char, b: &str, needle: &str) -> bool {
     format!("{}{sep}{}", &a[from..], &b[..to]).contains(needle)
 }
 
-fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
+pub(crate) fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
     match p {
         Pattern::Sub(needle) if case => display.contains(needle.as_str()),
         Pattern::Sub(needle) => match lower {
@@ -163,7 +166,7 @@ fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
     }
 }
 
-fn split_ext(name: &str) -> (&str, &str) {
+pub(crate) fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
         _ => (name, ""),
@@ -201,10 +204,8 @@ pub(crate) fn costly(node: &Node) -> bool {
 
 pub(crate) fn eval(node: &Node, e: &mut Entry<'_>) -> bool {
     match node {
-        Node::And(parts) => {
-            parts.iter().filter(|n| !costly(n)).all(|n| eval(n, e))
-                && parts.iter().filter(|n| costly(n)).all(|n| eval(n, e))
-        }
+        // `memo::compile` already put the cheap parts first.
+        Node::And(parts) => parts.iter().all(|n| eval(n, e)),
         Node::Or(parts) => parts.iter().any(|n| eval(n, e)),
         Node::Not(n) => !eval(n, e),
         Node::Term(t) => term(t, e),
@@ -224,6 +225,9 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
     let slot = e.slot;
     match &t.test {
         Test::Any => true,
+        Test::Memo(i, files_only) => {
+            !(*files_only && e.folder()) && e.memo.is_some_and(|m| m.get(*i, engine.name[slot]))
+        }
         Test::Text(Target::Name, p) => find(p, case, e.name(), Some(e.lower())),
         Test::Text(Target::Stem, p) => {
             let (stem, _) = split_ext(e.name());

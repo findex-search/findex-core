@@ -6,6 +6,7 @@
 //! The trigram index and query planner from `findex-bench` plug in behind [`Engine::search`] next.
 
 mod eval;
+mod memo;
 mod names;
 mod query;
 mod tree;
@@ -131,6 +132,72 @@ struct Device {
     name: String,
 }
 
+/// Devices, Mount Points and hidden Volumes as the Catalog has them.
+struct Meta {
+    hidden: std::collections::HashSet<(i64, i64)>,
+    devices: HashMap<i64, Device>,
+    volume_paths: HashMap<(i64, i64), String>,
+    mounts: HashMap<(i64, i64), String>,
+}
+
+impl Meta {
+    fn read(catalog: &Catalog) -> Result<Self, CatalogError> {
+        let mounts = catalog.mount_points()?;
+        Ok(Self {
+            hidden: catalog
+                .hidden_volumes()?
+                .into_iter()
+                .map(|(d, v)| (d.0, v))
+                .collect(),
+            devices: catalog
+                .devices()?
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.id.0,
+                        Device {
+                            owner: d.owner_id,
+                            name: d.name,
+                        },
+                    )
+                })
+                .collect(),
+            volume_paths: mounts
+                .iter()
+                .filter_map(|m| Some(((m.device.0, m.volume_id), m.volume_path.clone()?)))
+                .collect(),
+            mounts: mounts
+                .into_iter()
+                .map(|m| {
+                    let path = String::from_utf8_lossy(&m.mount_point).into_owned();
+                    ((m.device.0, m.volume_id), path)
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Changes read from the Catalog, to apply under a short write lock ([`Engine::apply`]).
+pub struct Pending {
+    rows: Vec<(Key, Option<EntryRow>)>,
+    last_seq: i64,
+    meta: Meta,
+}
+
+impl Pending {
+    /// Number of Changes read.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// True when nothing changed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 /// The in-RAM index.
 pub struct Engine {
     slot_of: HashMap<Key, u32>,
@@ -149,6 +216,8 @@ pub struct Engine {
     /// Volumes hidden from search (Settings → Sources).
     hidden: std::collections::HashSet<(i64, i64)>,
     last_seq: i64,
+    /// Totals of everything searchable, per owner (`None`: all), kept until the next change.
+    indexed: std::sync::Mutex<HashMap<Option<i64>, Counts>>,
     /// Folder paths for path Queries, kept until the next change.
     folders: std::sync::Mutex<Option<std::sync::Arc<eval::Folders>>>,
     /// Children lists and Name counts for `child:`/`empty:`/`dupe:`, kept until the next change.
@@ -177,6 +246,7 @@ impl Engine {
             hidden: std::collections::HashSet::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
             folders: std::sync::Mutex::new(None),
+            indexed: std::sync::Mutex::new(HashMap::new()),
             tree: std::sync::Mutex::new(None),
         };
         catalog.for_each_entry(|row| e.upsert(&row))?;
@@ -184,30 +254,65 @@ impl Engine {
         Ok(e)
     }
 
-    /// Applies Change Log records newer than the last one applied.
+    /// Applies Change Log records newer than the last one applied. Same as [`Engine::pending`]
+    /// followed by [`Engine::apply`].
     ///
     /// # Errors
     /// Catalog errors.
     pub fn sync(&mut self, catalog: &Catalog) -> Result<usize, CatalogError> {
-        let mut applied = 0;
+        let p = self.pending(catalog)?;
+        Ok(self.apply(p))
+    }
+
+    /// Reads what changed in the Catalog since the last [`Engine::apply`], without changing the
+    /// Engine: callers hold only a read lock (searches keep running) while this reads SQLite.
+    ///
+    /// # Errors
+    /// Catalog errors.
+    pub fn pending(&self, catalog: &Catalog) -> Result<Pending, CatalogError> {
+        let mut rows = Vec::new();
+        let mut last_seq = self.last_seq;
         loop {
-            let changes = catalog.changes_since(self.last_seq, 50_000)?;
+            let changes = catalog.changes_since(last_seq, 50_000)?;
             if changes.is_empty() {
                 break;
             }
             for c in &changes {
                 let key = (c.device.0, c.volume_id, c.local_id);
-                // Read the current row: a later Change may already have deleted it.
-                match catalog.entry(c.device, c.volume_id, c.local_id)? {
-                    Some(row) if !c.deleted => self.upsert(&row),
-                    _ => self.remove(key),
-                }
-                self.last_seq = c.seq;
-                applied += 1;
+                // The current row: a later Change may already have deleted it.
+                let row = match catalog.entry(c.device, c.volume_id, c.local_id)? {
+                    Some(row) if !c.deleted => Some(row),
+                    _ => None,
+                };
+                rows.push((key, row));
+                last_seq = c.seq;
             }
         }
-        self.refresh_meta(catalog)?;
-        Ok(applied)
+        Ok(Pending {
+            rows,
+            last_seq,
+            meta: Meta::read(catalog)?,
+        })
+    }
+
+    /// Applies what [`Engine::pending`] read; fast, so the write lock is held only briefly.
+    /// Returns the number of Changes applied.
+    pub fn apply(&mut self, p: Pending) -> usize {
+        let n = p.rows.len();
+        if n > 0
+            && let Ok(c) = self.indexed.get_mut()
+        {
+            c.clear();
+        }
+        for (key, row) in p.rows {
+            match row {
+                Some(row) => self.upsert(&row),
+                None => self.remove(key),
+            }
+        }
+        self.last_seq = self.last_seq.max(p.last_seq);
+        self.set_meta(p.meta);
+        n
     }
 
     /// Entries currently searchable.
@@ -233,37 +338,18 @@ impl Engine {
     /// # Errors
     /// Catalog errors.
     pub fn refresh_meta(&mut self, catalog: &Catalog) -> Result<(), CatalogError> {
-        self.hidden = catalog
-            .hidden_volumes()?
-            .into_iter()
-            .map(|(d, v)| (d.0, v))
-            .collect();
-        self.devices = catalog
-            .devices()?
-            .into_iter()
-            .map(|d| {
-                (
-                    d.id.0,
-                    Device {
-                        owner: d.owner_id,
-                        name: d.name,
-                    },
-                )
-            })
-            .collect();
-        let mounts = catalog.mount_points()?;
-        self.volume_paths = mounts
-            .iter()
-            .filter_map(|m| Some(((m.device.0, m.volume_id), m.volume_path.clone()?)))
-            .collect();
-        self.mounts = mounts
-            .into_iter()
-            .map(|m| {
-                let path = String::from_utf8_lossy(&m.mount_point).into_owned();
-                ((m.device.0, m.volume_id), path)
-            })
-            .collect();
+        self.set_meta(Meta::read(catalog)?);
         Ok(())
+    }
+
+    fn set_meta(&mut self, m: Meta) {
+        if let Ok(c) = self.indexed.get_mut() {
+            c.clear();
+        }
+        self.hidden = m.hidden;
+        self.devices = m.devices;
+        self.volume_paths = m.volume_paths;
+        self.mounts = m.mounts;
     }
 
     /// Totals per Volume `(device, volume)` over every live Entry (for the Sources view).
@@ -372,7 +458,8 @@ impl Engine {
                 .and_then(|d| i64::try_from(d.as_nanos()).ok())
                 .unwrap_or(0)
         });
-        let parsed = query::parse(&self.volume_paths_to_mounts(&q.text), now)?;
+        let mut parsed = query::parse(&self.volume_paths_to_mounts(&q.text), now)?;
+        let memo = memo::compile(&mut parsed.root, &self.names);
         // The caller's Devices, minus Volumes hidden from search.
         let owned = |slot: usize| {
             let (device, volume, _) = self.key[slot];
@@ -389,7 +476,13 @@ impl Engine {
                     && owned(s)
                     && eval::eval(
                         &parsed.root,
-                        &mut eval::Entry::new(self, folders.as_deref(), tree.as_deref(), s),
+                        &mut eval::Entry::new(
+                            self,
+                            Some(&memo),
+                            folders.as_deref(),
+                            tree.as_deref(),
+                            s,
+                        ),
                     )
             })
             .collect();
@@ -419,11 +512,23 @@ impl Engine {
             .par_iter()
             .map(|&s| self.counts(s))
             .reduce(Counts::default, Counts::add);
-        let indexed = (0..self.key.len())
-            .into_par_iter()
-            .filter(|&s| self.alive[s] && owned(s))
-            .map(|s| self.counts(s))
-            .reduce(Counts::default, Counts::add);
+        // Everything the caller can search: the same for every Query until the index changes.
+        let cached = self
+            .indexed
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&q.owner).copied());
+        let indexed = cached.unwrap_or_else(|| {
+            let c = (0..self.key.len())
+                .into_par_iter()
+                .filter(|&s| self.alive[s] && owned(s))
+                .map(|s| self.counts(s))
+                .reduce(Counts::default, Counts::add);
+            if let Ok(mut m) = self.indexed.lock() {
+                m.insert(q.owner, c);
+            }
+            c
+        });
         let want = q.offset.saturating_add(q.count.min(1000)).min(total);
         if want > 0 && want < hits.len() {
             hits.select_nth_unstable_by(want - 1, cmp);

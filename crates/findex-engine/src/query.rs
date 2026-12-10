@@ -121,6 +121,9 @@ pub(crate) enum Test {
     Empty,
     /// Another Entry has the same Name (`dupe:`).
     Dupe,
+    /// A name-only test computed once per distinct Name before the search (`memo` module):
+    /// index into the memo, and whether it holds for Files only (`ext:`).
+    Memo(usize, bool),
 }
 
 #[derive(Debug, Clone)]
