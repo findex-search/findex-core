@@ -344,3 +344,41 @@ fn volume_guid_paths_show_and_match() -> Result<(), CatalogError> {
     assert!(e.get(pc.0, 1, 99).is_none());
     Ok(())
 }
+
+#[test]
+fn child_empty_and_dupe_filters() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "/")?;
+    cat.apply_batch(
+        pc,
+        &batch(
+            1,
+            vec![
+                rec(1, 0, "photos", EntryKind::Folder, 0),
+                rec(2, 1, "a.jpg", EntryKind::File, 1),
+                rec(3, 1, "b.jpg", EntryKind::File, 1),
+                rec(4, 1, "raw", EntryKind::Folder, 0),
+                rec(5, 0, "empty", EntryKind::Folder, 0),
+                rec(6, 0, "A.JPG", EntryKind::File, 1),
+            ],
+        ),
+    )?;
+    let e = Engine::load(&cat)?;
+    let run = |q: &str| -> Result<Vec<String>, QueryError> {
+        let mut n: Vec<String> = names(&e.search(&query(q))?)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        n.sort();
+        Ok(n)
+    };
+    assert_eq!(run("child:a.jpg")?, ["photos"]);
+    assert_eq!(run("child:*.jpg")?, ["photos"]);
+    assert_eq!(run("childcount:3")?, ["photos"]);
+    assert_eq!(run("childfilecount:2")?, ["photos"]);
+    assert_eq!(run("childfoldercount:>0")?, ["photos"]);
+    assert_eq!(run("empty:")?, ["empty", "raw"]);
+    assert_eq!(run("dupe:")?, ["A.JPG", "a.jpg"]);
+    assert_eq!(run("dupe: !a")?, Vec::<String>::new());
+    Ok(())
+}

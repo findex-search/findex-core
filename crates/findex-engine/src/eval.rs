@@ -58,15 +58,22 @@ impl Folders {
 pub(crate) struct Entry<'a> {
     engine: &'a Engine,
     folders: Option<&'a Folders>,
+    tree: Option<&'a crate::tree::Tree>,
     slot: usize,
     parent: Option<Cow<'a, FolderPath>>,
 }
 
 impl<'a> Entry<'a> {
-    pub(crate) fn new(engine: &'a Engine, folders: Option<&'a Folders>, slot: usize) -> Self {
+    pub(crate) fn new(
+        engine: &'a Engine,
+        folders: Option<&'a Folders>,
+        tree: Option<&'a crate::tree::Tree>,
+        slot: usize,
+    ) -> Self {
         Self {
             engine,
             folders,
+            tree,
             slot,
             parent: None,
         }
@@ -163,6 +170,23 @@ fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// True when `node` looks at children or other Entries (needs a [`crate::tree::Tree`]).
+pub(crate) fn needs_tree(node: &Node) -> bool {
+    match node {
+        Node::And(v) | Node::Or(v) => v.iter().any(needs_tree),
+        Node::Not(n) => needs_tree(n),
+        Node::Term(t) => matches!(
+            t.test,
+            Test::Child(_)
+                | Test::ChildCount(_)
+                | Test::ChildFiles(_)
+                | Test::ChildFolders(_)
+                | Test::Empty
+                | Test::Dupe
+        ),
+    }
+}
+
 /// True when evaluating `node` builds a full path (evaluated last inside an AND).
 pub(crate) fn costly(node: &Node) -> bool {
     match node {
@@ -237,6 +261,32 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
                 .map_or("", |d| d.name.as_str());
             find(p, case, name, None)
         }
+        Test::Child(p) => e.tree.is_some_and(|t| {
+            e.folder()
+                && t.children(slot).iter().any(|&c| {
+                    let id = engine.name[c as usize];
+                    find(
+                        p,
+                        case,
+                        engine.names.display(id),
+                        Some(engine.names.lower(id)),
+                    )
+                })
+        }),
+        Test::ChildCount(c) | Test::ChildFiles(c) | Test::ChildFolders(c) => {
+            e.folder()
+                && e.tree.is_some_and(|tree| {
+                    let (files, folders) = tree.counts(engine, slot);
+                    let n = match &t.test {
+                        Test::ChildFiles(_) => files,
+                        Test::ChildFolders(_) => folders,
+                        _ => files + folders,
+                    };
+                    c.matches(Some(i128::from(n)))
+                })
+        }
+        Test::Empty => e.folder() && e.tree.is_some_and(|t| t.children(slot).is_empty()),
+        Test::Dupe => e.tree.is_some_and(|t| t.dupe(engine, slot)),
     }
 }
 

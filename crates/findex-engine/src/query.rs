@@ -112,6 +112,15 @@ pub(crate) enum Test {
     Len(Cmp),
     Root,
     Device(Pattern),
+    /// A Folder with a child whose Name matches (`child:`).
+    Child(Pattern),
+    ChildCount(Cmp),
+    ChildFiles(Cmp),
+    ChildFolders(Cmp),
+    /// A Folder without children (`empty:`).
+    Empty,
+    /// Another Entry has the same Name (`dupe:`).
+    Dupe,
 }
 
 #[derive(Debug, Clone)]
@@ -157,13 +166,6 @@ const UNSUPPORTED: &[&str] = &[
     "attrib",
     "attributes",
     "bitdepth",
-    "child",
-    "child-count",
-    "childcount",
-    "child-file-count",
-    "childfilecount",
-    "child-folder-count",
-    "childfoldercount",
     "comment",
     "content",
     "dc",
@@ -172,8 +174,6 @@ const UNSUPPORTED: &[&str] = &[
     "dateaccessed",
     "dr",
     "daterun",
-    "dupe",
-    "empty",
     "genre",
     "height",
     "length",
@@ -450,6 +450,14 @@ impl Parser {
             "depth" | "parents" => term(Test::Depth(values::number(value)?)),
             "len" => term(Test::Len(values::number(value)?)),
             "root" => term(Test::Root),
+            "child" => term(Test::Child(compile(value, mods, true)?)),
+            "childcount" | "child-count" => term(Test::ChildCount(values::number(value)?)),
+            "childfilecount" | "child-file-count" => term(Test::ChildFiles(values::number(value)?)),
+            "childfoldercount" | "child-folder-count" => {
+                term(Test::ChildFolders(values::number(value)?))
+            }
+            "empty" => term(Test::Empty),
+            "dupe" => term(Test::Dupe),
             "count" => {
                 let n: usize = value
                     .parse()
