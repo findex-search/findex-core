@@ -142,25 +142,15 @@ impl<'a> Entry<'a> {
     }
 }
 
-/// True when `a + sep + b` contains `needle`, without allocating the joined string for the
-/// common cases.
+/// True when `a + sep + b` contains `needle`, without building the joined string: a match
+/// across the join covers the separator, so it is one of the separators in `needle`, with the
+/// text before it ending `a` and the text after it starting `b`.
 fn joined_contains(a: &str, sep: char, b: &str, needle: &str) -> bool {
-    if a.contains(needle) || b.contains(needle) {
-        return true;
-    }
-    if needle.len() < 2 && !needle.starts_with(sep) {
-        return false;
-    }
-    // A match across the separator lies within needle.len() bytes on each side.
-    let mut from = a.len().saturating_sub(needle.len());
-    while !a.is_char_boundary(from) {
-        from += 1;
-    }
-    let mut to = needle.len().min(b.len());
-    while !b.is_char_boundary(to) {
-        to -= 1;
-    }
-    format!("{}{sep}{}", &a[from..], &b[..to]).contains(needle)
+    a.contains(needle)
+        || b.contains(needle)
+        || needle
+            .match_indices(sep)
+            .any(|(k, _)| a.ends_with(&needle[..k]) && b.starts_with(&needle[k + sep.len_utf8()..]))
 }
 
 pub(crate) fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
@@ -317,5 +307,18 @@ mod tests {
         assert!(joined_contains("/srv", '/', "abc", "abc"));
         assert!(!joined_contains("/srv", '/', "abc", "srvabc"));
         assert!(joined_contains("é", '/', "ü", "é/ü"));
+        assert!(joined_contains(
+            "c:\\x\\downloads",
+            '\\',
+            "f",
+            "\\downloads\\"
+        ));
+        assert!(!joined_contains(
+            "c:\\x\\download",
+            '\\',
+            "sf",
+            "\\downloads\\"
+        ));
+        assert!(joined_contains("/a", '/', "b", "/"));
     }
 }
