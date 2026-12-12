@@ -18,6 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptors = protox::compile(&files, [&root])?;
     prost_build::Config::new()
         // Raw names and Cursors are opaque byte strings; `bytes::Bytes` isn't needed.
+        // Ordered maps: Volume Properties encode and list in key order.
+        .btree_map(["."])
         .compile_fds(descriptors)?;
     Ok(())
 }

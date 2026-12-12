@@ -8,6 +8,7 @@
 mod apply;
 mod auth;
 mod devices;
+mod properties;
 mod read;
 mod schema;
 mod sources;
@@ -15,6 +16,7 @@ mod sources;
 pub use apply::{ApplyOutcome, ReconcileOutcome};
 pub use auth::EnrollOutcome;
 pub use devices::{Device, DeviceId, VolumeResume};
+pub use properties::Properties;
 pub use read::{ChangeRow, DeviceInfo, EntryRow, MountPoint};
 pub use sources::{SourceDevice, SourceVolume};
 

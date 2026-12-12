@@ -123,45 +123,25 @@ message VolumeAnnounce {
   // Windows: the volume GUID path, e.g. `\\?\Volume{0b0e9a0c-...}\`; stays the same when the
   // drive letter changes. Empty elsewhere.
   string volume_path = 9;
-  // What the Agent knows about the Volume and the disk under it (Settings → Sources). Every
-  // field is best effort: an Agent leaves out what its platform can't see.
-  DiskInfo disk = 10;
+  reserved 10;
+  reserved "disk";
+  // Volume Properties: what the Agent knows about the Volume and the disk under it, as dotted
+  // keys with raw typed values (`partition.free_bytes`, `smart.temperature_c`). Best effort: an
+  // Agent leaves out what its platform can't see. Each announce replaces the whole set. Key
+  // naming and units: docs/volume-properties.md in the planning repo.
+  map<string, PropertyValue> properties = 11;
 }
 
-// Capacity and hardware of a Volume and its disk.
-message DiskInfo {
-  // Volume label ("Data", "LENOVO TAB").
-  string label = 1;
-  // Size and free space of the filesystem, in bytes (0 = unknown).
-  uint64 total_bytes = 2;
-  uint64 free_bytes = 3;
-  // The disk: model and serial number (the Server shows serials to admins only).
-  string model = 4;
-  string serial = 5;
-  // How it's attached: "sata", "nvme", "usb", "sd", "emmc", "ufs", "scsi", "virtual", "network".
-  string bus = 6;
-  // USB link speed in Mbit/s (480 = USB 2, 5000 = USB 3.0 …), 0 when not USB or unknown.
-  uint32 usb_speed_mbps = 7;
-  // Where it's plugged in, as the OS names it ("ata3", "usb2-1.4", "nvme0").
-  string port = 8;
-  bool removable = 9;
-  // Rotational disk (HDD) vs solid state; unset when unknown.
-  optional bool rotational = 10;
-  // SMART overall assessment: "ok", "failing", or empty when unknown.
-  string health = 11;
-  // Disk temperature in °C, when known.
-  optional int32 temperature_c = 12;
-  // The device node ("/dev/sda1", "\\.\PhysicalDrive0").
-  string device = 13;
-  // SMART counters, when the Agent can read them (smartctl, or the OS).
-  optional uint64 power_on_hours = 14;
-  optional uint64 power_cycles = 15;
-  // SSD wear: percentage of rated endurance used (NVMe "percentage used"), 0-100+.
-  optional uint32 wear_percent = 16;
-  // Reallocated (HDD) or media error (NVMe) count; non-zero is worth a look.
-  optional uint64 bad_sectors = 17;
-  // Firmware revision of the disk.
-  string firmware = 18;
+// One raw Volume Property value. Never a formatted string: `40.9`, not `"40.9°C"`.
+message PropertyValue {
+  oneof kind {
+    int64 int = 1;
+    double float = 2;
+    string text = 3;
+    bool flag = 4;
+    // A point in time, Unix ns (keys ending in `_at`).
+    int64 time_ns = 5;
+  }
 }
 
 // Where the Server can wake this Device (a UnifiedPush endpoint, e.g. an ntfy topic URL) when

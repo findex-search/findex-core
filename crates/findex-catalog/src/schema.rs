@@ -126,10 +126,26 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, key)
     ) WITHOUT ROWID;
     ",
+    // v12: free-form Volume Properties replace the typed disk details (`disk_info`). Agents
+    // announce every Volume at Session start, so the set fills again on their next connection.
+    r"
+    CREATE TABLE volume_properties (
+        device_id INTEGER NOT NULL,
+        volume_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        type TEXT NOT NULL,
+        -- No declared type: BLOB affinity stores each value as given ('ANY' would be NUMERIC and
+        -- turn the text '0042' into 42).
+        value,
+        PRIMARY KEY (device_id, volume_id, key),
+        FOREIGN KEY (device_id, volume_id) REFERENCES volumes(device_id, volume_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    ALTER TABLE volumes DROP COLUMN disk_info;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 11;
+pub(crate) const LATEST: u32 = 12;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

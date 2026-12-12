@@ -138,8 +138,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Creates or updates a Volume from a `VolumeAnnounce`. Sync state (Cursor, sequence) is
-    /// kept.
+    /// Creates or updates a Volume from a `VolumeAnnounce` and replaces its Volume Properties.
+    /// Sync state (Cursor, sequence) is kept.
     ///
     /// # Errors
     /// SQLite errors or an out-of-range id.
@@ -155,27 +155,29 @@ impl Catalog {
             .map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
             .collect::<Vec<_>>()
             .join("\n");
-        self.conn.execute(
+        let volume_id = to_i64(v.volume_id, "volume_id")?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path,
-                                 index_roots, disk_info)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                 index_roots)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(device_id, volume_id) DO UPDATE SET
                fingerprint = excluded.fingerprint, filesystem = excluded.filesystem,
                mount_point = excluded.mount_point, volume_path = excluded.volume_path,
-               index_roots = excluded.index_roots,
-               -- An Agent that doesn't report disk details keeps the last ones.
-               disk_info = COALESCE(excluded.disk_info, disk_info)",
+               index_roots = excluded.index_roots",
             params![
                 device.0,
-                to_i64(v.volume_id, "volume_id")?,
+                volume_id,
                 v.fingerprint,
                 v.filesystem,
                 mount,
                 Some(v.volume_path.as_str()).filter(|p| !p.is_empty()),
                 Some(roots).filter(|r| !r.is_empty()),
-                v.disk.as_ref().map(prost::Message::encode_to_vec)
             ],
         )?;
+        // The announce carries the whole set: keys it no longer has are gone.
+        crate::properties::replace(&tx, device, volume_id, &v.properties)?;
+        tx.commit()?;
         Ok(())
     }
 

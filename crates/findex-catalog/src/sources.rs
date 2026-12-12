@@ -5,7 +5,7 @@ use rusqlite::params;
 use crate::{Catalog, CatalogError, DeviceId};
 
 /// One Volume of a [`SourceDevice`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceVolume {
     /// Agent-assigned Volume id.
     pub volume_id: i64,
@@ -24,12 +24,12 @@ pub struct SourceVolume {
     pub index_roots: Vec<String>,
     /// When the Server last applied a Batch for this Volume, Unix ns.
     pub last_synced_ns: Option<i64>,
-    /// Capacity and hardware as last reported by the Agent.
-    pub disk: Option<findex_proto::v1::DiskInfo>,
+    /// Volume Properties as last announced by the Agent, in key order.
+    pub properties: crate::Properties,
 }
 
 /// One Device and who owns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceDevice {
     /// Catalog id.
     pub id: DeviceId,
@@ -73,7 +73,7 @@ impl Catalog {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots, disk_info, last_synced_ns FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots, last_synced_ns FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -93,13 +93,14 @@ impl Catalog {
                             .get::<_, Option<String>>(6)?
                             .map(|s| s.lines().map(str::to_owned).collect())
                             .unwrap_or_default(),
-                        disk: r
-                            .get::<_, Option<Vec<u8>>>(7)?
-                            .and_then(|b| prost::Message::decode(b.as_slice()).ok()),
-                        last_synced_ns: r.get(8)?,
+                        last_synced_ns: r.get(7)?,
+                        properties: crate::Properties::new(),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            for v in &mut d.volumes {
+                v.properties = self.volume_properties(d.id, v.volume_id)?;
+            }
         }
         Ok(devices)
     }

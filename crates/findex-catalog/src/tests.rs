@@ -4,6 +4,7 @@ use findex_proto::v1::{
 };
 
 use super::*;
+use findex_proto::v1::property_value::Kind;
 
 const VOL: u64 = 7;
 
@@ -443,20 +444,50 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
             volume_id: VOL,
             mount_point: Some(root("/storage")),
             index_roots: vec![root("/storage/0F57-08D8")],
-            disk: Some(findex_proto::v1::DiskInfo {
-                label: "LENOVO TAB".into(),
-                total_bytes: 64_000_000_000,
-                free_bytes: 10_000_000_000,
-                bus: "sd".into(),
-                ..Default::default()
-            }),
+            properties: props(&[
+                ("partition.label", Kind::Text("TABLET".into())),
+                ("partition.total_bytes", Kind::Int(64_000_000_000)),
+                ("disk.bus", Kind::Text("sd".into())),
+                ("smart.temperature_c", Kind::Float(40.9)),
+                ("disk.removable", Kind::Flag(true)),
+                ("x.example.code", Kind::Text("0042".into())),
+            ]),
             ..VolumeAnnounce::default()
         },
     )?;
     let listed = cat.sources(None)?;
     let vol = &listed.iter().find(|d| d.id == dev).expect("listed").volumes[0];
     assert_eq!(vol.index_roots, ["/storage/0F57-08D8"]);
-    assert_eq!(vol.disk.as_ref().map(|d| d.bus.as_str()), Some("sd"));
+    assert_eq!(vol.properties.len(), 6);
+    assert_eq!(
+        vol.properties["smart.temperature_c"].kind,
+        Some(Kind::Float(40.9))
+    );
+    assert_eq!(
+        vol.properties["x.example.code"].kind,
+        Some(Kind::Text("0042".into())),
+        "text stays text"
+    );
+    assert_eq!(
+        vol.properties["disk.removable"].kind,
+        Some(Kind::Flag(true))
+    );
+    // A later announce replaces the whole set.
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            mount_point: Some(root("/storage")),
+            properties: props(&[("partition.free_bytes", Kind::Int(5))]),
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    let listed = cat.sources(None)?;
+    let vol = &listed.iter().find(|d| d.id == dev).expect("listed").volumes[0];
+    assert_eq!(
+        vol.properties.keys().collect::<Vec<_>>(),
+        ["partition.free_bytes"]
+    );
     assert_eq!(vol.last_synced_ns, None);
     let own = cat.sources(Some(other))?;
     assert_eq!(
@@ -477,4 +508,21 @@ fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     assert_eq!(cat.user_pref(alex, "bookmarks")?.as_deref(), Some("[2]"));
     assert_eq!(cat.user_pref(sam, "bookmarks")?, None);
     Ok(())
+}
+
+/// A property set from `(key, value)` pairs.
+fn props(
+    pairs: &[(&str, findex_proto::v1::property_value::Kind)],
+) -> std::collections::BTreeMap<String, findex_proto::v1::PropertyValue> {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            (
+                (*k).to_owned(),
+                findex_proto::v1::PropertyValue {
+                    kind: Some(v.clone()),
+                },
+            )
+        })
+        .collect()
 }
