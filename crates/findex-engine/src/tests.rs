@@ -390,3 +390,29 @@ fn first_n_over_parallel_chunks_keeps_the_smallest() {
     got.sort_unstable();
     assert_eq!(got, (399_000..400_000).collect::<Vec<_>>());
 }
+
+#[test]
+fn index_root_slash_gives_single_slash_paths() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pi = device(&cat, "alex", "pi", b"k1", "/")?;
+    cat.apply_batch(
+        pi,
+        &batch(
+            1,
+            vec![
+                rec(2, 0, "/", EntryKind::Folder, 0),
+                rec(3, 2, "usr", EntryKind::Folder, 0),
+                rec(4, 3, "bin", EntryKind::Folder, 0),
+                rec(5, 4, "tool", EntryKind::File, 1),
+            ],
+        ),
+    )?;
+    let e = Engine::load(&cat)?;
+    let r = e.search(&query("tool")).expect("valid query");
+    assert_eq!(r.hits[0].parent_path, "/usr/bin");
+    let r = e.search(&query("usr")).expect("valid query");
+    assert_eq!(r.hits[0].parent_path, "/");
+    let r = e.search(&query("path:/usr/bin/tool")).expect("valid query");
+    assert_eq!(names(&r), ["tool"]);
+    Ok(())
+}

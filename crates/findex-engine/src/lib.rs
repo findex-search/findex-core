@@ -677,11 +677,18 @@ impl Engine {
             parent = self.parent[p as usize];
         }
         parts.reverse();
+        // An Index Root of `/` is a folder whose Name is the separator itself; it adds nothing to
+        // the path (else `/usr` would show as `///usr`), and alone it is the path `/`.
+        let root_only = |p: &str| !p.is_empty() && p.trim_matches(['/', '\\']).is_empty();
+        let parts: Vec<&str> = parts.into_iter().filter(|p| !root_only(p)).collect();
         let mut path = mount.trim_end_matches(['/', '\\']).to_owned();
         let depth = path.split(['/', '\\']).filter(|c| !c.is_empty()).count() + parts.len();
         for p in parts {
             path.push(sep);
             path.push_str(p);
+        }
+        if path.is_empty() && root_only(mount) {
+            path.push(sep);
         }
         (path, sep, depth)
     }

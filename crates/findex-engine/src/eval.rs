@@ -45,6 +45,8 @@ impl Folders {
                     let name = engine.names.display(engine.name[s]);
                     let full = if parent.is_empty() {
                         name.to_owned()
+                    } else if parent.ends_with(sep) {
+                        format!("{parent}{name}")
                     } else {
                         format!("{parent}{sep}{name}")
                     };
