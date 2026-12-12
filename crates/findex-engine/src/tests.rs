@@ -157,6 +157,23 @@ fn sync_applies_later_batches_incrementally() -> Result<(), CatalogError> {
 }
 
 #[test]
+fn forget_volume_drops_its_entries() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let nas = device(&cat, "alex", "nas", b"k1", "/mnt/data")?;
+    let pc = device(&cat, "alex", "pc", b"k2", "C:")?;
+    cat.apply_batch(nas, &batch(1, vec![rec(1, 0, "a.mkv", EntryKind::File, 5)]))?;
+    cat.apply_batch(pc, &batch(1, vec![rec(1, 0, "b.mkv", EntryKind::File, 7)]))?;
+    let mut e = Engine::load(&cat)?;
+    assert!(cat.forget_volume(nas, 1)?);
+    assert_eq!(e.forget_volume(&cat, nas.0, 1)?, 1);
+    let r = e.search(&query("mkv")).expect("valid query");
+    assert_eq!(names(&r), ["b.mkv"]);
+    assert!(!e.volume_counts().contains_key(&(nas.0, 1)));
+    assert_eq!(e.sync(&cat)?, 0);
+    Ok(())
+}
+
+#[test]
 fn sorting_paging_and_terms() -> Result<(), CatalogError> {
     let mut cat = Catalog::open_in_memory()?;
     let d = device(&cat, "alex", "pc", b"k1", "C:\\")?;

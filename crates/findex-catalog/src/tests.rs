@@ -498,6 +498,28 @@ fn sources_list_devices_with_owner_and_volumes() -> Result<(), CatalogError> {
 }
 
 #[test]
+fn forget_volume_deletes_entries_properties_and_changes() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            properties: props(&[("partition.label", Kind::Text("Old".into()))]),
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    let vol = i64::try_from(VOL).unwrap_or_default();
+    assert!(cat.forget_volume(dev, vol)?);
+    assert_eq!(cat.entry_count(dev)?, 0);
+    assert_eq!(cat.changes_since(0, 100)?.len(), 0);
+    assert_eq!(cat.volume_properties(dev, vol)?.len(), 0);
+    assert_eq!(cat.sources(None)?[0].volumes.len(), 0);
+    assert!(!cat.forget_volume(dev, vol)?, "already gone");
+    Ok(())
+}
+
+#[test]
 fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     let cat = Catalog::open_in_memory()?;
     let alex = cat.ensure_user("alex")?;

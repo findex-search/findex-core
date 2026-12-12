@@ -448,6 +448,36 @@ impl Engine {
         self.mounts = m.mounts;
     }
 
+    /// Drops every Entry of a forgotten Volume ([`Catalog::forget_volume`]) and re-reads the
+    /// Devices and Mount Points. The Catalog keeps no Change Log records for it, so
+    /// [`Engine::sync`] can't do this. Returns the number of Entries dropped.
+    ///
+    /// # Errors
+    /// Catalog errors.
+    ///
+    /// [`Catalog::forget_volume`]: findex_catalog::Catalog::forget_volume
+    pub fn forget_volume(
+        &mut self,
+        catalog: &Catalog,
+        device: i64,
+        volume: i64,
+    ) -> Result<usize, CatalogError> {
+        let mut dropped = 0;
+        if let Some(&v) = self.vol_of.get(&(device, volume)) {
+            self.folders.touch();
+            self.tree.touch();
+            self.rank.touch();
+            for s in 0..self.key.len() {
+                if self.vol[s] == v && self.alive[s] {
+                    self.alive[s] = false;
+                    dropped += 1;
+                }
+            }
+        }
+        self.refresh_meta(catalog)?;
+        Ok(dropped)
+    }
+
     /// Totals per Volume `(device, volume)` over every live Entry (for the Sources view).
     #[must_use]
     pub fn volume_counts(&self) -> HashMap<(i64, i64), Counts> {

@@ -122,6 +122,34 @@ impl Catalog {
         Ok(n == 1)
     }
 
+    /// Forgets a Volume: deletes its Entries, Volume Properties, Change Log records and the
+    /// Volume itself, in one transaction. Returns false when it doesn't exist. An Agent that
+    /// still announces the Volume brings it back on its next Session (as a fresh full sync).
+    ///
+    /// # Errors
+    /// Database errors.
+    pub fn forget_volume(
+        &mut self,
+        device: DeviceId,
+        volume_id: i64,
+    ) -> Result<bool, CatalogError> {
+        let tx = self.conn.transaction()?;
+        let p = params![device.0, volume_id];
+        for sql in [
+            "DELETE FROM change_log WHERE device_id = ?1 AND volume_id = ?2",
+            "DELETE FROM entries WHERE device_id = ?1 AND volume_id = ?2",
+            "DELETE FROM volume_properties WHERE device_id = ?1 AND volume_id = ?2",
+        ] {
+            tx.execute(sql, p)?;
+        }
+        let n = tx.execute(
+            "DELETE FROM volumes WHERE device_id = ?1 AND volume_id = ?2",
+            p,
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     /// Volumes hidden from search.
     ///
     /// # Errors
