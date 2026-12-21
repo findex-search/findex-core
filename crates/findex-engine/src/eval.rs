@@ -28,44 +28,57 @@ impl FolderPath {
 
 /// Full paths of all folders, built once per Query that needs paths, so each Entry finds its
 /// parent path with one lookup instead of walking its parents.
+///
+/// Paths are kept for folders only, and per Entry just one `u32`: with tens of millions of
+/// Entries, a path slot per Entry cost about a gigabyte.
 pub(crate) struct Folders {
-    paths: Vec<Option<FolderPath>>,
-    /// Each Entry's parent slot (`u32::MAX`: none indexed), so lookups skip the key hash map.
-    parent_of: Vec<u32>,
+    paths: Vec<FolderPath>,
+    /// Per slot: the index in `paths` of its parent folder (`u32::MAX`: none indexed).
+    parent_path: Vec<u32>,
 }
 
 impl Folders {
     pub(crate) fn build(engine: &Engine) -> Self {
         use rayon::prelude::*;
-        let paths = (0..engine.key.len())
+        let n = engine.key.len();
+        let folder = |s: usize| engine.alive[s] && engine.kind[s] == KIND_FOLDER;
+        // Per slot: its index in `paths` when it is a folder.
+        let mut index = vec![u32::MAX; n];
+        let mut next = 0u32;
+        for (s, i) in index.iter_mut().enumerate() {
+            if folder(s) {
+                *i = next;
+                next = next.saturating_add(1);
+            }
+        }
+        let paths = (0..n)
             .into_par_iter()
+            .filter(|&s| folder(s))
             .map(|s| {
-                (engine.alive[s] && engine.kind[s] == KIND_FOLDER).then(|| {
-                    let (parent, sep, depth) = engine.parent_path(s);
-                    let name = engine.names.display(engine.name[s]);
-                    let full = if parent.is_empty() {
-                        name.to_owned()
-                    } else if parent.ends_with(sep) {
-                        format!("{parent}{name}")
-                    } else {
-                        format!("{parent}{sep}{name}")
-                    };
-                    FolderPath::new(full, sep, depth + 1)
-                })
+                let (parent, sep, depth) = engine.parent_path(s);
+                let name = engine.names.display(engine.name[s]);
+                let full = if parent.is_empty() {
+                    name.to_owned()
+                } else if parent.ends_with(sep) {
+                    format!("{parent}{name}")
+                } else {
+                    format!("{parent}{sep}{name}")
+                };
+                FolderPath::new(full, sep, depth + 1)
             })
             .collect();
-        let parent_of = (0..engine.key.len())
+        let parent_path = (0..n)
             .into_par_iter()
             .map(|s| {
                 let (device, volume, _) = engine.key[s];
                 engine
                     .slot_of
                     .get(&(device, volume, engine.parent[s]))
-                    .copied()
+                    .and_then(|&p| index.get(p as usize).copied())
                     .unwrap_or(u32::MAX)
             })
             .collect();
-        Self { paths, parent_of }
+        Self { paths, parent_path }
     }
 }
 
@@ -113,10 +126,7 @@ impl<'a> Entry<'a> {
     fn parent(&mut self) -> &FolderPath {
         let (engine, slot, folders) = (self.engine, self.slot, self.folders);
         self.parent.get_or_insert_with(|| {
-            let cached = folders.and_then(|f| {
-                let p = *f.parent_of.get(slot)?;
-                f.paths.get(p as usize)?.as_ref()
-            });
+            let cached = folders.and_then(|f| f.paths.get(*f.parent_path.get(slot)? as usize));
             cached.map_or_else(
                 || {
                     let (path, sep, depth) = engine.parent_path(slot);
@@ -253,9 +263,9 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
         Test::Size(c) => c.matches(if e.folder() {
             None
         } else {
-            engine.size[slot].map(i128::from)
+            crate::known(engine.size[slot]).map(i128::from)
         }),
-        Test::DateModified(c) => c.matches(engine.mtime[slot].map(i128::from)),
+        Test::DateModified(c) => c.matches(crate::known(engine.mtime[slot]).map(i128::from)),
         Test::Depth(c) => {
             let depth = e.parent().depth;
             c.matches(i128::try_from(depth).ok())

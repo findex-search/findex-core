@@ -17,21 +17,24 @@ pub(crate) struct Tree {
 impl Tree {
     pub(crate) fn build(engine: &Engine) -> Self {
         let n = engine.key.len();
-        let parent_slot = |s: usize| -> Option<usize> {
+        // Parent slot per slot, `u32::MAX` for none (4 bytes each, not 16 for `Option<usize>`).
+        let parent_slot = |s: usize| -> u32 {
             if !engine.alive[s] || engine.parent[s] == 0 {
-                return None;
+                return u32::MAX;
             }
             let (device, volume, _) = engine.key[s];
             engine
                 .slot_of
                 .get(&(device, volume, engine.parent[s]))
-                .map(|&p| p as usize)
-                .filter(|&p| engine.alive[p])
+                .copied()
+                .filter(|&p| engine.alive[p as usize])
+                .unwrap_or(u32::MAX)
         };
         let mut count = vec![0u32; n + 1];
-        let parents: Vec<Option<usize>> = (0..n).map(parent_slot).collect();
-        for p in parents.iter().flatten() {
-            count[*p + 1] += 1;
+        let parents: Vec<u32> = (0..n).map(parent_slot).collect();
+        let parent = |p: &u32| (*p != u32::MAX).then_some(*p as usize);
+        for p in parents.iter().filter_map(parent) {
+            count[p + 1] += 1;
         }
         for i in 1..=n {
             count[i] += count[i - 1];
@@ -40,9 +43,9 @@ impl Tree {
         let mut fill = count;
         let mut children = vec![0u32; start[n] as usize];
         for (s, p) in parents.iter().enumerate() {
-            if let (Some(p), Ok(s)) = (p, u32::try_from(s)) {
-                children[fill[*p] as usize] = s;
-                fill[*p] += 1;
+            if let (Some(p), Ok(s)) = (parent(p), u32::try_from(s)) {
+                children[fill[p] as usize] = s;
+                fill[p] += 1;
             }
         }
         let mut per_id = vec![0u32; engine.names.len()];

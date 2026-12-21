@@ -47,6 +47,14 @@ const STALE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 const STALE_FOR: std::time::Duration = std::time::Duration::ZERO;
 
 /// A structure built from the index on demand, rebuilt once it is out of date for [`STALE_FOR`].
+/// An unknown Size or Date Modified. It sorts first, as `None` did.
+const NONE: i64 = i64::MIN;
+
+/// A stored Size or Date Modified as an `Option`.
+fn known(v: i64) -> Option<i64> {
+    (v != NONE).then_some(v)
+}
+
 struct Stale<T> {
     inner: std::sync::Mutex<Option<(std::sync::Arc<T>, Option<std::time::Instant>)>>,
 }
@@ -84,6 +92,9 @@ impl<T> Stale<T> {
             }
             _ => {}
         }
+        // Drop the old one first, so the two never sit in RAM together (gigabytes at tens of
+        // millions of Entries). Queries still running keep theirs.
+        *inner = None;
         let v = std::sync::Arc::new(build());
         *inner = Some((std::sync::Arc::clone(&v), None));
         v
@@ -295,8 +306,9 @@ pub struct Engine {
     parent: Vec<i64>,
     name: Vec<u32>,
     kind: Vec<i32>,
-    size: Vec<Option<i64>>,
-    mtime: Vec<Option<i64>>,
+    /// Size and Date Modified, [`NONE`] when unknown (an `Option<i64>` takes twice the room).
+    size: Vec<i64>,
+    mtime: Vec<i64>,
     alive: Vec<bool>,
     names: Names,
     devices: HashMap<i64, Device>,
@@ -346,6 +358,7 @@ impl Engine {
             rank: Stale::default(),
         };
         catalog.for_each_entry(|row| e.upsert(&row))?;
+        e.shrink();
         e.refresh_meta(catalog)?;
         Ok(e)
     }
@@ -534,17 +547,31 @@ impl Engine {
             self.parent.push(0);
             self.name.push(0);
             self.kind.push(0);
-            self.size.push(None);
-            self.mtime.push(None);
+            self.size.push(NONE);
+            self.mtime.push(NONE);
             self.alive.push(false);
             s as usize
         };
         self.parent[slot] = row.parent_local_id;
         self.name[slot] = name;
         self.kind[slot] = row.kind;
-        self.size[slot] = row.size;
-        self.mtime[slot] = row.mtime_ns;
+        self.size[slot] = row.size.unwrap_or(NONE);
+        self.mtime[slot] = row.mtime_ns.unwrap_or(NONE);
         self.alive[slot] = true;
+    }
+
+    /// Gives back the spare room growing left behind (up to half of each per-slot list).
+    fn shrink(&mut self) {
+        self.slot_of.shrink_to_fit();
+        self.vol.shrink_to_fit();
+        self.key.shrink_to_fit();
+        self.parent.shrink_to_fit();
+        self.name.shrink_to_fit();
+        self.kind.shrink_to_fit();
+        self.size.shrink_to_fit();
+        self.mtime.shrink_to_fit();
+        self.alive.shrink_to_fit();
+        self.names.shrink();
     }
 
     fn remove(&mut self, key: Key) {
@@ -677,7 +704,7 @@ impl Engine {
             size: if folder {
                 0
             } else {
-                self.size[slot]
+                known(self.size[slot])
                     .and_then(|v| u64::try_from(v).ok())
                     .unwrap_or(0)
             },
@@ -768,8 +795,8 @@ impl Engine {
             parent_path: path,
             name: self.names.display(self.name[slot]).to_owned(),
             folder: self.kind[slot] == KIND_FOLDER,
-            size: self.size[slot],
-            mtime_ns: self.mtime[slot],
+            size: known(self.size[slot]),
+            mtime_ns: known(self.mtime[slot]),
         }
     }
 }

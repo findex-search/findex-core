@@ -57,6 +57,12 @@ impl Names {
         &self.lower[id as usize]
     }
 
+    pub(crate) fn shrink(&mut self) {
+        self.ids.shrink_to_fit();
+        self.display.shrink_to_fit();
+        self.lower.shrink_to_fit();
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.display.len()
     }
