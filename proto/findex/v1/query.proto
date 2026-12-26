@@ -112,6 +112,16 @@ message SourceDevice {
   // When the last Session ended, or started if it is still open.
   optional int64 last_seen_ns = 10;
   repeated SourceVolume volumes = 11;
+  // Physical disks, also those without an indexed Volume.
+  repeated SourceDisk disks = 12;
+}
+
+message SourceDisk {
+  string disk_id = 1;
+  repeated string volume_ids = 2;
+  // When the Agent reported this disk.
+  int64 reported_ns = 3;
+  map<string, PropertyValue> properties = 4;
 }
 
 message SourceVolume {

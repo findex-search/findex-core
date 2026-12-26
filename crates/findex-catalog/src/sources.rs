@@ -57,6 +57,8 @@ pub struct SourceDevice {
     pub platform: Option<String>,
     /// Its Volumes.
     pub volumes: Vec<SourceVolume>,
+    /// Its physical disks, also those without an indexed Volume.
+    pub disks: Vec<crate::SourceDisk>,
 }
 
 /// A list stored one item per line.
@@ -91,6 +93,7 @@ impl Catalog {
                     agent_version: r.get(6)?,
                     platform: r.get(7)?,
                     volumes: Vec::new(),
+                    disks: Vec::new(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -123,6 +126,7 @@ impl Catalog {
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            d.disks = self.disks(d.id)?;
             for v in &mut d.volumes {
                 v.properties = self.volume_properties(d.id, v.volume_id)?;
             }

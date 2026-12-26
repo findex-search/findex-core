@@ -32,22 +32,28 @@ pub(crate) fn replace(
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for (key, value) in props {
-        let (ty, v): (&str, rusqlite::types::Value) = match &value.kind {
-            Some(Kind::Int(i)) => ("int", (*i).into()),
-            Some(Kind::Float(f)) => ("float", (*f).into()),
-            Some(Kind::Text(t)) => ("text", t.clone().into()),
-            Some(Kind::Flag(b)) => ("flag", i64::from(*b).into()),
-            Some(Kind::TimeNs(t)) => ("time", (*t).into()),
-            // An empty value says nothing; the Agent omits unknown keys anyway.
-            None => continue,
+        // An empty value says nothing; the Agent omits unknown keys anyway.
+        let Some((ty, v)) = encode(value) else {
+            continue;
         };
         insert.execute(params![device.0, volume_id, key, ty, v])?;
     }
     Ok(())
 }
 
+/// A value's `type` column and SQLite value; `None` when it's empty.
+pub(crate) fn encode(value: &PropertyValue) -> Option<(&'static str, rusqlite::types::Value)> {
+    Some(match value.kind.as_ref()? {
+        Kind::Int(i) => ("int", (*i).into()),
+        Kind::Float(f) => ("float", (*f).into()),
+        Kind::Text(t) => ("text", t.clone().into()),
+        Kind::Flag(b) => ("flag", i64::from(*b).into()),
+        Kind::TimeNs(t) => ("time", (*t).into()),
+    })
+}
+
 /// Builds a value from a stored row; `None` for a type this version doesn't know.
-fn decode(ty: &str, v: rusqlite::types::Value) -> Option<PropertyValue> {
+pub(crate) fn decode(ty: &str, v: rusqlite::types::Value) -> Option<PropertyValue> {
     use rusqlite::types::Value as V;
     let kind = match (ty, v) {
         ("int", V::Integer(i)) => Kind::Int(i),

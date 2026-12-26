@@ -25,6 +25,7 @@ message AgentMessage {
     ThumbnailsRevoked thumbnails_revoked = 12;
     Enroll enroll = 13;
     PushEndpoint push_endpoint = 16;
+    DisksAnnounce disks = 17;
   }
   // Logical stream: 0 = control and Batches; a Transfer uses its transfer_id. Implementations
   // send stream-0 messages before queued Transfer data (priority).
@@ -130,6 +131,23 @@ message VolumeAnnounce {
   // Agent leaves out what its platform can't see. Each announce replaces the whole set. Key
   // naming and units: docs/volume-properties.md in the planning repo.
   map<string, PropertyValue> properties = 11;
+}
+
+// Every physical disk the Agent can see on its Device, whether or not a Volume it indexes is on
+// it (a parity disk, the second member of a pool). Sent after the VolumeAnnounces and again from
+// time to time; each one replaces the whole list.
+message DisksAnnounce {
+  repeated Disk disks = 1;
+}
+
+message Disk {
+  // Stable for the physical disk wherever it is plugged in: its serial number or World Wide Name.
+  // A disk without either has only its device name, marked `dev:`.
+  string disk_id = 1;
+  // The indexed Volumes with data on this disk.
+  repeated uint64 volume_ids = 2;
+  // `disk.*`, `smart.*` and `nvme.*`, named as in Volume Properties.
+  map<string, PropertyValue> properties = 3;
 }
 
 // One raw Volume Property value. Never a formatted string: `40.9`, not `"40.9°C"`.

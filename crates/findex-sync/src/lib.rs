@@ -277,6 +277,10 @@ fn active(
             catalog.announce_volume(device, &v)?;
             Vec::new()
         }
+        Body::Disks(d) => {
+            catalog.announce_disks(device, &d.disks)?;
+            Vec::new()
+        }
         Body::Batch(b) => match catalog.apply_batch(device, &b)? {
             ApplyOutcome::Applied { .. } | ApplyOutcome::Duplicate => {
                 vec![reply(server_message::Body::BatchAck(BatchAck {

@@ -152,10 +152,30 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE volumes ADD COLUMN access_tier TEXT;
     ALTER TABLE volumes ADD COLUMN announced_ns INTEGER;
     ",
+    // v14: the physical disks of each Device (`DisksAnnounce`), with their health.
+    r"
+    CREATE TABLE disks (
+        device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        disk_id TEXT NOT NULL,
+        -- Ids of the Volumes on it, one per line.
+        volume_ids TEXT NOT NULL,
+        reported_ns INTEGER NOT NULL,
+        PRIMARY KEY (device_id, disk_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE disk_properties (
+        device_id INTEGER NOT NULL,
+        disk_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        type TEXT NOT NULL,
+        value,
+        PRIMARY KEY (device_id, disk_id, key),
+        FOREIGN KEY (device_id, disk_id) REFERENCES disks(device_id, disk_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 13;
+pub(crate) const LATEST: u32 = 14;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {

@@ -550,6 +550,31 @@ fn sources_carry_agent_and_announce_facts() -> Result<(), CatalogError> {
 }
 
 #[test]
+fn announced_disks_replace_the_old_list() -> Result<(), CatalogError> {
+    let (cat, dev) = setup()?;
+    let disk = |id: &str, volumes: Vec<u64>, passed| findex_proto::v1::Disk {
+        disk_id: id.into(),
+        volume_ids: volumes,
+        properties: props(&[("smart.passed", Kind::Flag(passed))]),
+    };
+    cat.announce_disks(dev, &[disk("OLD", vec![VOL], true)])?;
+    cat.announce_disks(
+        dev,
+        &[disk("PARITY", vec![], true), disk("DATA", vec![VOL], false)],
+    )?;
+    let disks = &cat.sources(None)?[0].disks;
+    let ids: Vec<_> = disks.iter().map(|d| d.disk_id.as_str()).collect();
+    assert_eq!(ids, ["DATA", "PARITY"], "the replaced disk is gone");
+    assert_eq!(disks[0].volume_ids, [VOL.cast_signed()]);
+    assert_eq!(
+        disks[0].properties["smart.passed"].kind,
+        Some(Kind::Flag(false))
+    );
+    assert!(disks[1].volume_ids.is_empty() && disks[1].reported_ns > 0);
+    Ok(())
+}
+
+#[test]
 fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     let cat = Catalog::open_in_memory()?;
     let alex = cat.ensure_user("alex")?;
