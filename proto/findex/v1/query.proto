@@ -5,6 +5,7 @@ syntax = "proto3";
 package findex.v1;
 
 import "findex/v1/common.proto";
+import "findex/v1/sync.proto";
 
 enum Availability {
   AVAILABILITY_UNSPECIFIED = 0;
@@ -86,4 +87,52 @@ message QueryResponse {
   bytes result_set_token = 3;
   // True when the timeout cut the search short; total_results is then a lower bound.
   bool partial = 4;
+}
+
+// Every Source a User may access, for Modules (`host.sources`).
+message SourcesResponse {
+  // Server clock, Unix ns: what the times below are compared with.
+  int64 server_time_ns = 1;
+  repeated SourceDevice devices = 2;
+}
+
+message SourceDevice {
+  string device_id = 1;
+  string name = 2;
+  string owner = 3;
+  // From the Agent's last Hello; empty when it hasn't connected since the Server records them.
+  string platform = 4;
+  string agent_version = 5;
+  // Whether a Session is open now.
+  Availability availability = 6;
+  // `online`, `syncing`, `sending`, `standby` (checks in now and then) or `offline`.
+  string state = 7;
+  bool revoked = 8;
+  int64 created_ns = 9;
+  // When the last Session ended, or started if it is still open.
+  optional int64 last_seen_ns = 10;
+  repeated SourceVolume volumes = 11;
+}
+
+message SourceVolume {
+  string volume_id = 1;
+  string mount_point = 2;
+  string volume_path = 3;
+  repeated string index_roots = 4;
+  string filesystem = 5;
+  repeated string capabilities = 6;
+  string access_tier = 7;
+  // Hidden from search.
+  bool hidden = 8;
+  // Last applied Batch.
+  optional int64 last_synced_ns = 9;
+  // A Reconcile has begun and not ended.
+  bool reconciling = 10;
+  // Entry totals in the Search Engine; `size_bytes` is the sum of File sizes.
+  uint64 entries = 11;
+  uint64 folders = 12;
+  uint64 size_bytes = 13;
+  // When the Agent reported `properties`; they can be much older than the Device's last contact.
+  optional int64 properties_reported_ns = 14;
+  map<string, PropertyValue> properties = 15;
 }

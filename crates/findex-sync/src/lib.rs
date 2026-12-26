@@ -243,6 +243,7 @@ impl ServerSession {
             &hello.install_nonce,
             now_ns,
         )?;
+        catalog.set_agent_info(device.id, &hello.agent_version, &hello.platform)?;
         let volumes = catalog
             .resume(device.id)?
             .into_iter()

@@ -520,6 +520,36 @@ fn forget_volume_deletes_entries_properties_and_changes() -> Result<(), CatalogE
 }
 
 #[test]
+fn sources_carry_agent_and_announce_facts() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    let before = crate::now_ns();
+    cat.set_agent_info(dev, "0.14.0", "linux")?;
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            capabilities: vec!["fanotify".into(), "file_identity".into()],
+            access_tier: "admin".into(),
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    cat.touch_device(dev)?;
+    cat.reconcile_begin(dev, VOL, 7)?;
+    let d = &cat.sources(None)?[0];
+    assert_eq!(d.agent_version.as_deref(), Some("0.14.0"));
+    assert_eq!(d.platform.as_deref(), Some("linux"));
+    assert!(d.last_seen_ns.is_some_and(|t| t >= before));
+    let v = &d.volumes[0];
+    assert_eq!(v.capabilities, ["fanotify", "file_identity"]);
+    assert_eq!(v.access_tier.as_deref(), Some("admin"));
+    assert!(v.announced_ns.is_some_and(|t| t >= before));
+    assert!(v.reconciling);
+    cat.reconcile_end(dev, VOL, 7, true)?;
+    assert!(!cat.sources(None)?[0].volumes[0].reconciling);
+    Ok(())
+}
+
+#[test]
 fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     let cat = Catalog::open_in_memory()?;
     let alex = cat.ensure_user("alex")?;

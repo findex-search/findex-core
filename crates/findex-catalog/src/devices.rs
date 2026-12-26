@@ -128,6 +128,36 @@ impl Catalog {
         Ok(())
     }
 
+    /// Records the Agent build and platform from an accepted Hello.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn set_agent_info(
+        &self,
+        device: DeviceId,
+        agent_version: &str,
+        platform: &str,
+    ) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE devices SET agent_version = NULLIF(?2, ''), platform = NULLIF(?3, '')
+             WHERE id = ?1",
+            params![device.0, agent_version, platform],
+        )?;
+        Ok(())
+    }
+
+    /// Records that a Device was connected until now (its Session ended).
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn touch_device(&self, device: DeviceId) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE devices SET last_seen_ns = ?2 WHERE id = ?1",
+            params![device.0, crate::now_ns()],
+        )?;
+        Ok(())
+    }
+
     /// Revokes a Device Credential.
     ///
     /// # Errors
@@ -155,16 +185,18 @@ impl Catalog {
             .map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
             .collect::<Vec<_>>()
             .join("\n");
+        let capabilities = v.capabilities.join("\n");
         let volume_id = to_i64(v.volume_id, "volume_id")?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO volumes(device_id, volume_id, fingerprint, filesystem, mount_point, volume_path,
-                                 index_roots)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                 index_roots, capabilities, access_tier, announced_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(device_id, volume_id) DO UPDATE SET
                fingerprint = excluded.fingerprint, filesystem = excluded.filesystem,
                mount_point = excluded.mount_point, volume_path = excluded.volume_path,
-               index_roots = excluded.index_roots",
+               index_roots = excluded.index_roots, capabilities = excluded.capabilities,
+               access_tier = excluded.access_tier, announced_ns = excluded.announced_ns",
             params![
                 device.0,
                 volume_id,
@@ -173,6 +205,9 @@ impl Catalog {
                 mount,
                 Some(v.volume_path.as_str()).filter(|p| !p.is_empty()),
                 Some(roots).filter(|r| !r.is_empty()),
+                Some(capabilities).filter(|c| !c.is_empty()),
+                Some(v.access_tier.as_str()).filter(|t| !t.is_empty()),
+                crate::now_ns(),
             ],
         )?;
         // The announce carries the whole set: keys it no longer has are gone.

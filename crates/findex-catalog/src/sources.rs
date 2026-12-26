@@ -24,6 +24,14 @@ pub struct SourceVolume {
     pub index_roots: Vec<String>,
     /// When the Server last applied a Batch for this Volume, Unix ns.
     pub last_synced_ns: Option<i64>,
+    /// Capabilities the Agent reported for this Volume.
+    pub capabilities: Vec<String>,
+    /// How the Agent got its access (`shizuku`, `admin` …), when reported.
+    pub access_tier: Option<String>,
+    /// A Reconcile has begun and not ended (it is running, or the Session broke off).
+    pub reconciling: bool,
+    /// When the Agent last announced this Volume, Unix ns: the age of `properties`.
+    pub announced_ns: Option<i64>,
     /// Volume Properties as last announced by the Agent, in key order.
     pub properties: crate::Properties,
 }
@@ -41,10 +49,21 @@ pub struct SourceDevice {
     pub revoked: bool,
     /// Enrollment time, Unix ns.
     pub created_ns: i64,
-    /// Last Session, Unix ns.
+    /// When the last Session started or, once it ended, when it did, Unix ns.
     pub last_seen_ns: Option<i64>,
+    /// Agent build from the last Hello.
+    pub agent_version: Option<String>,
+    /// Platform from the last Hello (`linux`, `windows`, `android`).
+    pub platform: Option<String>,
     /// Its Volumes.
     pub volumes: Vec<SourceVolume>,
+}
+
+/// A list stored one item per line.
+fn lines(stored: Option<String>) -> Vec<String> {
+    stored
+        .map(|s| s.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 impl Catalog {
@@ -54,7 +73,8 @@ impl Catalog {
     /// Database errors.
     pub fn sources(&self, owner: Option<i64>) -> Result<Vec<SourceDevice>, CatalogError> {
         let mut stmt = self.conn.prepare(
-            "SELECT d.id, d.name, u.name, d.revoked, d.created_ns, d.last_seen_ns
+            "SELECT d.id, d.name, u.name, d.revoked, d.created_ns, d.last_seen_ns,
+                    d.agent_version, d.platform
              FROM devices d JOIN users u ON u.id = d.owner_id
              WHERE ?1 IS NULL OR d.owner_id = ?1
              ORDER BY u.name, d.name",
@@ -68,12 +88,16 @@ impl Catalog {
                     revoked: r.get::<_, i64>(3)? != 0,
                     created_ns: r.get(4)?,
                     last_seen_ns: r.get(5)?,
+                    agent_version: r.get(6)?,
+                    platform: r.get(7)?,
                     volumes: Vec::new(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut vols = self.conn.prepare(
-            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots, last_synced_ns FROM volumes
+            "SELECT volume_id, filesystem, mount_point, last_seq, hidden, volume_path, index_roots, last_synced_ns,
+                    capabilities, access_tier, reconcile_epoch IS NOT NULL, announced_ns
+             FROM volumes
              WHERE device_id = ?1 ORDER BY mount_point",
         )?;
         for d in &mut devices {
@@ -89,11 +113,12 @@ impl Catalog {
                         last_seq: r.get(3)?,
                         hidden: r.get::<_, i64>(4)? != 0,
                         volume_path: r.get::<_, Option<String>>(5)?.filter(|p| !p.is_empty()),
-                        index_roots: r
-                            .get::<_, Option<String>>(6)?
-                            .map(|s| s.lines().map(str::to_owned).collect())
-                            .unwrap_or_default(),
+                        index_roots: lines(r.get(6)?),
                         last_synced_ns: r.get(7)?,
+                        capabilities: lines(r.get(8)?),
+                        access_tier: r.get(9)?,
+                        reconciling: r.get(10)?,
+                        announced_ns: r.get(11)?,
                         properties: crate::Properties::new(),
                     })
                 })?

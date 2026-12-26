@@ -142,10 +142,20 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     ALTER TABLE volumes DROP COLUMN disk_info;
     ",
+    // v13: what Sources shows about the Agent (from its Hello) and the last announce of each
+    // Volume, with its time: Volume Properties are only as fresh as that. Empty until the next
+    // Session.
+    r"
+    ALTER TABLE devices ADD COLUMN agent_version TEXT;
+    ALTER TABLE devices ADD COLUMN platform TEXT;
+    ALTER TABLE volumes ADD COLUMN capabilities TEXT;
+    ALTER TABLE volumes ADD COLUMN access_tier TEXT;
+    ALTER TABLE volumes ADD COLUMN announced_ns INTEGER;
+    ",
 ];
 
 /// The schema version this build writes.
-pub(crate) const LATEST: u32 = 12;
+pub(crate) const LATEST: u32 = 13;
 
 /// Applies pending migrations. Refuses a database newer than this build.
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), CatalogError> {
