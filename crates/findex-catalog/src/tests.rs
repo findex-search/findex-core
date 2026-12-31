@@ -575,6 +575,27 @@ fn announced_disks_replace_the_old_list() -> Result<(), CatalogError> {
 }
 
 #[test]
+fn the_wal_is_emptied_unless_something_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("findex-wal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catalog.db");
+    let cat = Catalog::open(&path)?;
+    let wal = || std::fs::metadata(dir.join("catalog.db-wal")).map(|m| m.len());
+    let reader = rusqlite::Connection::open(&path)?;
+    cat.ensure_user("alex")?;
+    reader.execute_batch("BEGIN; SELECT count(*) FROM users;")?;
+    cat.ensure_user("sam")?;
+    assert!(!cat.merge_wal()? && wal()? > 0, "a reader needs the log");
+    reader.execute_batch("COMMIT")?;
+    assert!(cat.merge_wal()?);
+    assert_eq!(wal()?, 0);
+    drop((cat, reader));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
 fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     let cat = Catalog::open_in_memory()?;
     let alex = cat.ensure_user("alex")?;

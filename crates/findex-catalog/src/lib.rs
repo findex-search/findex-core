@@ -52,6 +52,9 @@ pub enum CatalogError {
     LastAdmin,
 }
 
+/// Size the write-ahead log file is cut back to once it starts over.
+const WAL_KEPT_BYTES: i64 = 256 << 20;
+
 /// An open Catalog.
 pub struct Catalog {
     conn: Connection,
@@ -79,8 +82,24 @@ impl Catalog {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Without a limit the log file keeps the size of its largest moment.
+        conn.pragma_update(None, "journal_size_limit", WAL_KEPT_BYTES)?;
         schema::migrate(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// Merges the write-ahead log into the database and empties its file. SQLite does the merging
+    /// by itself after every few megabytes, but the log can only start over when nothing reads an
+    /// older state: one long read from outside while Agents sync lets it grow by gigabytes.
+    /// Returns false when such a reader is in the way (after waiting for it a few seconds).
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn merge_wal(&self) -> Result<bool, CatalogError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
     }
 
     /// Schema version of the open database.
