@@ -1,109 +1,29 @@
 //! Evaluates a parsed Query ([`crate::query`]) against one Entry. Full paths are built only when
 //! a term needs them, and AND evaluates cheap terms before path terms.
 
-use std::borrow::Cow;
-
 use crate::query::{Mods, Node, Pattern, Target, Term, Test};
 use crate::{Engine, KIND_FOLDER};
-
-/// A folder's full path in display and lowercase form, its separator and number of parents.
-#[derive(Debug, Clone)]
-pub(crate) struct FolderPath {
-    display: Box<str>,
-    lower: Box<str>,
-    sep: char,
-    depth: usize,
-}
-
-impl FolderPath {
-    fn new(display: String, sep: char, depth: usize) -> Self {
-        Self {
-            lower: display.to_lowercase().into_boxed_str(),
-            display: display.into_boxed_str(),
-            sep,
-            depth,
-        }
-    }
-}
-
-/// Full paths of all folders, built once per Query that needs paths, so each Entry finds its
-/// parent path with one lookup instead of walking its parents.
-///
-/// Paths are kept for folders only, and per Entry just one `u32`: with tens of millions of
-/// Entries, a path slot per Entry cost about a gigabyte.
-pub(crate) struct Folders {
-    paths: Vec<FolderPath>,
-    /// Per slot: the index in `paths` of its parent folder (`u32::MAX`: none indexed).
-    parent_path: Vec<u32>,
-}
-
-impl Folders {
-    pub(crate) fn build(engine: &Engine) -> Self {
-        use rayon::prelude::*;
-        let n = engine.key.len();
-        let folder = |s: usize| engine.alive[s] && engine.kind[s] == KIND_FOLDER;
-        // Per slot: its index in `paths` when it is a folder.
-        let mut index = vec![u32::MAX; n];
-        let mut next = 0u32;
-        for (s, i) in index.iter_mut().enumerate() {
-            if folder(s) {
-                *i = next;
-                next = next.saturating_add(1);
-            }
-        }
-        let paths = (0..n)
-            .into_par_iter()
-            .filter(|&s| folder(s))
-            .map(|s| {
-                let (parent, sep, depth) = engine.parent_path(s);
-                let name = engine.names.display(engine.name[s]);
-                let full = if parent.is_empty() {
-                    name.to_owned()
-                } else if parent.ends_with(sep) {
-                    format!("{parent}{name}")
-                } else {
-                    format!("{parent}{sep}{name}")
-                };
-                FolderPath::new(full, sep, depth + 1)
-            })
-            .collect();
-        let parent_path = (0..n)
-            .into_par_iter()
-            .map(|s| {
-                let (device, volume, _) = engine.key[s];
-                engine
-                    .slot_of
-                    .get(&(device, volume, engine.parent[s]))
-                    .and_then(|&p| index.get(p as usize).copied())
-                    .unwrap_or(u32::MAX)
-            })
-            .collect();
-        Self { paths, parent_path }
-    }
-}
 
 /// Per-Entry values computed on first use.
 pub(crate) struct Entry<'a> {
     engine: &'a Engine,
-    memo: Option<&'a crate::memo::NameMemo>,
-    folders: Option<&'a Folders>,
+    memo: &'a crate::memo::Memo,
     tree: Option<&'a crate::tree::Tree>,
     slot: usize,
-    parent: Option<Cow<'a, FolderPath>>,
+    /// The parent folder's path, its separator and number of parents.
+    parent: Option<(String, char, usize)>,
 }
 
 impl<'a> Entry<'a> {
     pub(crate) fn new(
         engine: &'a Engine,
-        memo: Option<&'a crate::memo::NameMemo>,
-        folders: Option<&'a Folders>,
+        memo: &'a crate::memo::Memo,
         tree: Option<&'a crate::tree::Tree>,
         slot: usize,
     ) -> Self {
         Self {
             engine,
             memo,
-            folders,
             tree,
             slot,
             parent: None,
@@ -122,47 +42,23 @@ impl<'a> Entry<'a> {
         self.engine.kind[self.slot] == KIND_FOLDER
     }
 
-    /// The parent folder's path (the Mount Point for top-level Entries).
-    fn parent(&mut self) -> &FolderPath {
-        let (engine, slot, folders) = (self.engine, self.slot, self.folders);
-        self.parent.get_or_insert_with(|| {
-            let cached = folders.and_then(|f| f.paths.get(*f.parent_path.get(slot)? as usize));
-            cached.map_or_else(
-                || {
-                    let (path, sep, depth) = engine.parent_path(slot);
-                    Cow::Owned(FolderPath::new(path, sep, depth))
-                },
-                Cow::Borrowed,
-            )
-        })
+    /// The parent folder's path (the Mount Point for top-level Entries). Substring tests don't
+    /// need it ([`crate::paths`]); regular expressions, wildcards and `depth:` do.
+    fn parent(&mut self) -> &(String, char, usize) {
+        let (engine, slot) = (self.engine, self.slot);
+        self.parent.get_or_insert_with(|| engine.parent_path(slot))
     }
 
-    /// Matches `p` against the full path without building it for case-insensitive substrings.
     fn full_path_matches(&mut self, p: &Pattern, case: bool) -> bool {
-        let (name, lower) = (self.name(), self.lower());
-        let parent = self.parent();
-        if parent.display.is_empty() {
-            return find(p, case, name, Some(lower));
-        }
-        if let Pattern::Sub(needle) = p
-            && !case
-        {
-            return joined_contains(&parent.lower, parent.sep, lower, needle);
-        }
-        let full = format!("{}{}{name}", parent.display, parent.sep);
+        let name = self.name();
+        let (parent, sep, _) = self.parent();
+        let full = if parent.is_empty() || parent.ends_with(*sep) {
+            format!("{parent}{name}")
+        } else {
+            format!("{parent}{sep}{name}")
+        };
         find(p, case, &full, None)
     }
-}
-
-/// True when `a + sep + b` contains `needle`, without building the joined string: a match
-/// across the join covers the separator, so it is one of the separators in `needle`, with the
-/// text before it ending `a` and the text after it starting `b`.
-fn joined_contains(a: &str, sep: char, b: &str, needle: &str) -> bool {
-    a.contains(needle)
-        || b.contains(needle)
-        || needle
-            .match_indices(sep)
-            .any(|(k, _)| a.ends_with(&needle[..k]) && b.starts_with(&needle[k + sep.len_utf8()..]))
 }
 
 pub(crate) fn find(p: &Pattern, case: bool, display: &str, lower: Option<&str>) -> bool {
@@ -211,7 +107,7 @@ pub(crate) fn costly(node: &Node) -> bool {
         Node::Not(n) => costly(n),
         Node::Term(t) => matches!(
             t.test,
-            Test::Text(Target::FullPath | Target::Parent, _) | Test::Depth(_)
+            Test::Text(Target::FullPath | Target::Parent, _) | Test::Depth(_) | Test::Path(_)
         ),
     }
 }
@@ -240,7 +136,7 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
     match &t.test {
         Test::Any => true,
         Test::Memo(i, files_only) => {
-            !(*files_only && e.folder()) && e.memo.is_some_and(|m| m.get(*i, engine.name[slot]))
+            !(*files_only && e.folder()) && e.memo.get(*i, engine.name[slot])
         }
         Test::Text(Target::Name, p) => find(p, case, e.name(), Some(e.lower())),
         Test::Text(Target::Stem, p) => {
@@ -249,10 +145,8 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
             find(p, case, stem, Some(lower))
         }
         Test::Text(Target::FullPath, p) => e.full_path_matches(p, case),
-        Test::Text(Target::Parent, p) => {
-            let parent = e.parent();
-            find(p, case, &parent.display, Some(&parent.lower))
-        }
+        Test::Text(Target::Parent, p) => find(p, case, &e.parent().0, None),
+        Test::Path(i) => e.memo.path(*i, engine, slot),
         Test::Ext(list) => {
             !e.folder() && {
                 let (_, ext) = split_ext(e.lower());
@@ -267,11 +161,11 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
         }),
         Test::DateModified(c) => c.matches(crate::known(engine.mtime[slot]).map(i128::from)),
         Test::Depth(c) => {
-            let depth = e.parent().depth;
+            let depth = e.parent().2;
             c.matches(i128::try_from(depth).ok())
         }
         Test::Len(c) => c.matches(i128::try_from(e.name().encode_utf16().count()).ok()),
-        Test::Root => engine.parent[slot] == 0,
+        Test::Root => engine.parent[slot] == crate::TOP,
         Test::Device(p) => {
             let name = engine
                 .devices
@@ -305,32 +199,5 @@ fn term(t: &Term, e: &mut Entry<'_>) -> bool {
         }
         Test::Empty => e.folder() && e.tree.is_some_and(|t| t.children(slot).is_empty()),
         Test::Dupe => e.tree.is_some_and(|t| t.dupe(engine, slot)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::joined_contains;
-
-    #[test]
-    fn joined_contains_spans_the_separator() {
-        assert!(joined_contains("c:\\users", '\\', "notes.txt", "users\\no"));
-        assert!(joined_contains("/srv", '/', "a", "/a"));
-        assert!(joined_contains("/srv", '/', "abc", "abc"));
-        assert!(!joined_contains("/srv", '/', "abc", "srvabc"));
-        assert!(joined_contains("é", '/', "ü", "é/ü"));
-        assert!(joined_contains(
-            "c:\\x\\downloads",
-            '\\',
-            "f",
-            "\\downloads\\"
-        ));
-        assert!(!joined_contains(
-            "c:\\x\\download",
-            '\\',
-            "sf",
-            "\\downloads\\"
-        ));
-        assert!(joined_contains("/a", '/', "b", "/"));
     }
 }

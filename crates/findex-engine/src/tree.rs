@@ -19,16 +19,10 @@ impl Tree {
         let n = engine.key.len();
         // Parent slot per slot, `u32::MAX` for none (4 bytes each, not 16 for `Option<usize>`).
         let parent_slot = |s: usize| -> u32 {
-            if !engine.alive[s] || engine.parent[s] == 0 {
+            if !engine.alive[s] || engine.parent_slot(s).is_none_or(|p| !engine.alive[p]) {
                 return u32::MAX;
             }
-            let (device, volume, _) = engine.key[s];
-            engine
-                .slot_of
-                .get(&(device, volume, engine.parent[s]))
-                .copied()
-                .filter(|&p| engine.alive[p as usize])
-                .unwrap_or(u32::MAX)
+            engine.parent[s]
         };
         let mut count = vec![0u32; n + 1];
         let parents: Vec<u32> = (0..n).map(parent_slot).collect();

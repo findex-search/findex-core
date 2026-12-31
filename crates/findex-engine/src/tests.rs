@@ -433,3 +433,154 @@ fn index_root_slash_gives_single_slash_paths() -> Result<(), CatalogError> {
     assert_eq!(names(&r), ["tool"]);
     Ok(())
 }
+
+/// A small pseudo-random generator, so a failure repeats.
+fn next(seed: &mut u64) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    usize::try_from(*seed >> 33).unwrap_or(0)
+}
+
+#[test]
+fn path_tests_agree_with_the_path_text() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let mounts = ["C:\\", "/", "/mnt/ab", "\\\\nas\\a"];
+    let words = ["a", "ab", "B", "ba.b", "aa", "\u{e9}a"];
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    for (i, mount) in mounts.iter().enumerate() {
+        let d = device(&cat, "alex", mount, &[u8::try_from(i).unwrap_or(0)], mount)?;
+        let mut changes = Vec::new();
+        for id in 1..=120_u64 {
+            let parent = next(&mut seed) as u64 % id;
+            let kind = if id < 80 {
+                EntryKind::Folder
+            } else {
+                EntryKind::File
+            };
+            let parent = if parent >= 80 { 0 } else { parent };
+            changes.push(rec(
+                id,
+                parent,
+                words[next(&mut seed) % words.len()],
+                kind,
+                1,
+            ));
+        }
+        cat.apply_batch(d, &batch(1, changes))?;
+    }
+    let e = Engine::load(&cat)?;
+    let all: Vec<(String, String)> = (0..e.key.len())
+        .map(|s| {
+            let (parent, sep, _) = e.parent_path(s);
+            let name = e.names.display(e.name[s]);
+            let full = if parent.ends_with(sep) {
+                format!("{parent}{name}")
+            } else {
+                format!("{parent}{sep}{name}")
+            };
+            (parent, full)
+        })
+        .collect();
+    let mut needles: Vec<String> = [
+        "\\", "/", "/ab/", "nas\\a\\", "c:", "c:\\", "mnt/a", "/mnt", "zz",
+    ]
+    .map(str::to_owned)
+    .into();
+    for _ in 0..400 {
+        let full: Vec<char> = all[next(&mut seed) % all.len()].1.chars().collect();
+        let from = next(&mut seed) % full.len();
+        let to = from + 1 + next(&mut seed) % (full.len() - from);
+        needles.push(full[from..to].iter().collect());
+    }
+    for n in &needles {
+        for case in [false, true] {
+            let fold = |s: &str| if case { s.to_owned() } else { s.to_lowercase() };
+            let n = fold(n);
+            let sub = query::Pattern::Sub(n.clone());
+            let exact = query::Pattern::Exact(n.trim_end_matches(['/', '\\']).to_owned());
+            let test = |parent, p| paths::PathTest::new(&e, parent, p, case).expect("prepared");
+            let (full, parent, is) = (test(false, &sub), test(true, &sub), test(true, &exact));
+            for (s, (dir, path)) in all.iter().enumerate() {
+                assert_eq!(
+                    full.matches(&e, s),
+                    fold(path).contains(&n),
+                    "{n:?} in {path:?}"
+                );
+                // The Mount Point `/` alone is shown with its separator.
+                if dir != "/" {
+                    assert_eq!(
+                        parent.matches(&e, s),
+                        fold(dir).contains(&n),
+                        "{n:?} in {dir:?}"
+                    );
+                    let want = n.trim_end_matches(['/', '\\']);
+                    assert_eq!(is.matches(&e, s), fold(dir) == want, "{n:?} is {dir:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn entries_find_a_parent_that_comes_later_or_moves() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    let mut e = Engine::load(&cat)?;
+    let path = |e: &Engine| {
+        let r = e.search(&query("f.txt")).expect("valid query");
+        r.hits[0].parent_path.clone()
+    };
+    cat.apply_batch(pc, &batch(1, vec![rec(9, 5, "f.txt", EntryKind::File, 1)]))?;
+    e.sync(&cat)?;
+    assert_eq!(path(&e), "C:");
+    // It moves on while still waiting: the first parent no longer counts.
+    cat.apply_batch(pc, &batch(2, vec![rec(9, 6, "f.txt", EntryKind::File, 1)]))?;
+    e.sync(&cat)?;
+    cat.apply_batch(pc, &batch(3, vec![rec(5, 0, "old", EntryKind::Folder, 0)]))?;
+    e.sync(&cat)?;
+    assert_eq!(path(&e), "C:");
+    cat.apply_batch(pc, &batch(4, vec![rec(6, 5, "new", EntryKind::Folder, 0)]))?;
+    e.sync(&cat)?;
+    assert_eq!(path(&e), "C:\\old\\new");
+    assert!(e.orphans.is_empty() && e.awaited.is_empty());
+    Ok(())
+}
+
+#[test]
+fn parent_cycles_end() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    cat.apply_batch(
+        pc,
+        &batch(
+            1,
+            vec![
+                rec(1, 2, "a", EntryKind::Folder, 0),
+                rec(2, 1, "b", EntryKind::Folder, 0),
+                rec(3, 3, "self", EntryKind::Folder, 0),
+            ],
+        ),
+    )?;
+    let e = Engine::load(&cat)?;
+    assert_eq!(e.search(&query("path:x\\y")).expect("valid").total, 0);
+    assert_eq!(e.search(&query("path:self\\self")).expect("valid").total, 1);
+    Ok(())
+}
+
+#[test]
+fn a_passed_deadline_gives_a_partial_result() -> Result<(), CatalogError> {
+    let mut cat = Catalog::open_in_memory()?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    cat.apply_batch(pc, &batch(1, vec![rec(1, 0, "a", EntryKind::File, 1)]))?;
+    let e = Engine::load(&cat)?;
+    let q = Query {
+        deadline: Some(std::time::Instant::now()),
+        ..query("a")
+    };
+    let r = e.search(&q).expect("valid query");
+    assert!(r.partial && r.hits.is_empty());
+    assert!(!e.search(&query("a")).expect("valid query").partial);
+    Ok(())
+}

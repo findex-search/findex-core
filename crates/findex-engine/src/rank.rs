@@ -33,6 +33,11 @@ impl NameRank {
         Self { rank, order }
     }
 
+    /// Names there were when it was built.
+    pub(crate) fn len(&self) -> usize {
+        self.rank.len()
+    }
+
     /// The key of Name `id`. Names newer than the build get an even key: the gap between the
     /// distinct Names around them, or the odd key of an equal one. Callers break ties between
     /// equal even keys by comparing the text.

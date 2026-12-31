@@ -124,6 +124,8 @@ pub(crate) enum Test {
     /// A name-only test computed once per distinct Name before the search (`memo` module):
     /// index into the memo, and whether it holds for Files only (`ext:`).
     Memo(usize, bool),
+    /// A test on the path, prepared before the search (`paths` module): index into the memo.
+    Path(usize),
 }
 
 #[derive(Debug, Clone)]

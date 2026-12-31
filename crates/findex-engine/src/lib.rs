@@ -8,6 +8,7 @@
 mod eval;
 mod memo;
 mod names;
+mod paths;
 mod query;
 mod rank;
 mod tree;
@@ -32,12 +33,21 @@ pub fn macros() -> Vec<(&'static str, Vec<&'static str>)> {
 
 /// `EntryKind::Folder` (see `common.proto`).
 const KIND_FOLDER: i32 = 2;
+/// `Engine::parent` of an Entry at the top of its Volume.
+const TOP: u32 = u32::MAX;
+/// `Engine::parent` of an Entry whose parent isn't indexed (yet).
+const ORPHAN: u32 = u32::MAX - 1;
+/// Names added since the Name order was built before it is built again. Until then new Names are
+/// placed by comparing text, which costs a few comparisons each.
+const RANK_LAG: usize = 100_000;
+/// Entries looked at between two checks of a Query's deadline.
+const STEP: usize = 16 * 1024;
 /// Deepest parent chain followed when building a display path (guards against cycles).
 const MAX_DEPTH: usize = 4096;
 
 type Key = (i64, i64, i64);
 
-/// How long a structure built from the index (folder paths, the folder tree) may be used after
+/// How long a structure built from the index (the folder tree) may be used after
 /// the index changed. Building them takes seconds at millions of Entries, and a syncing Device
 /// changes the index every few seconds; results that need them may miss the last minute.
 #[cfg(not(test))]
@@ -77,6 +87,27 @@ impl<T> Stale<T> {
         if let Some((_, dirty)) = inner {
             dirty.get_or_insert_with(std::time::Instant::now);
         }
+    }
+
+    /// The one there is, unless `outdated`; otherwise a new one.
+    fn get_unless(
+        &self,
+        outdated: impl FnOnce(&T) -> bool,
+        build: impl FnOnce() -> T,
+    ) -> std::sync::Arc<T> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((v, _)) = &*inner
+            && !outdated(v)
+        {
+            return std::sync::Arc::clone(v);
+        }
+        *inner = None;
+        let v = std::sync::Arc::new(build());
+        *inner = Some((std::sync::Arc::clone(&v), None));
+        v
     }
 
     /// The current one, rebuilt with `build` when missing or out of date for too long.
@@ -163,6 +194,8 @@ pub struct Query {
     pub owner: Option<i64>,
     /// "Now" for relative dates (`dm:today`), Unix ns; `None` uses the system clock.
     pub now_ns: Option<i64>,
+    /// When to stop looking: the result then holds what was found so far ([`SearchResult::partial`]).
+    pub deadline: Option<std::time::Instant>,
 }
 
 /// One search result.
@@ -221,6 +254,8 @@ pub struct SearchResult {
     pub matched: Counts,
     /// Totals over every Entry the caller may see (the whole index for them).
     pub indexed: Counts,
+    /// The deadline passed before every Entry was looked at: there may be more matches.
+    pub partial: bool,
 }
 
 struct Device {
@@ -303,7 +338,11 @@ pub struct Engine {
     vols: Vec<(i64, i64)>,
     vol_of: HashMap<(i64, i64), u32>,
     key: Vec<Key>,
-    parent: Vec<i64>,
+    /// Slot of the parent folder, [`TOP`] or [`ORPHAN`].
+    parent: Vec<u32>,
+    /// Orphans and the parent each waits for, and the reverse.
+    orphans: HashMap<u32, Key>,
+    awaited: HashMap<Key, Vec<u32>>,
     name: Vec<u32>,
     kind: Vec<i32>,
     /// Size and Date Modified, [`NONE`] when unknown (an `Option<i64>` takes twice the room).
@@ -320,8 +359,6 @@ pub struct Engine {
     last_seq: i64,
     /// Totals of everything searchable, per owner (`None`: all), kept until the next change.
     indexed: std::sync::Mutex<HashMap<Option<i64>, Counts>>,
-    /// Folder paths for path Queries, kept until the next change.
-    folders: Stale<eval::Folders>,
     /// Children lists and Name counts for `child:`/`empty:`/`dupe:`, kept until the next change.
     tree: Stale<tree::Tree>,
     /// Name order as numbers for sorting by Name.
@@ -341,6 +378,8 @@ impl Engine {
             vol_of: HashMap::new(),
             key: Vec::new(),
             parent: Vec::new(),
+            orphans: HashMap::new(),
+            awaited: HashMap::new(),
             name: Vec::new(),
             kind: Vec::new(),
             size: Vec::new(),
@@ -352,12 +391,20 @@ impl Engine {
             volume_paths: HashMap::new(),
             hidden: std::collections::HashSet::new(),
             last_seq: i64::try_from(catalog.last_change_seq()?).unwrap_or(i64::MAX),
-            folders: Stale::default(),
             indexed: std::sync::Mutex::new(HashMap::new()),
             tree: Stale::default(),
             rank: Stale::default(),
         };
-        catalog.for_each_entry(|row| e.upsert(&row))?;
+        // Parents may come after their children: link them once every Entry has its slot.
+        let mut parents: Vec<i64> = Vec::new();
+        catalog.for_each_entry(|row| {
+            if let Some(slot) = e.store(&row) {
+                parents.resize(slot + 1, 0);
+                parents[slot] = row.parent_local_id;
+            }
+        })?;
+        e.link_all(&parents);
+        drop(parents);
         e.shrink();
         e.refresh_meta(catalog)?;
         Ok(e)
@@ -477,9 +524,7 @@ impl Engine {
     ) -> Result<usize, CatalogError> {
         let mut dropped = 0;
         if let Some(&v) = self.vol_of.get(&(device, volume)) {
-            self.folders.touch();
             self.tree.touch();
-            self.rank.touch();
             for s in 0..self.key.len() {
                 if self.vol[s] == v && self.alive[s] {
                     self.alive[s] = false;
@@ -512,30 +557,97 @@ impl Engine {
             })
     }
 
-    /// Folder paths, built on first use after a change.
-    fn folder_paths(&self) -> std::sync::Arc<eval::Folders> {
-        self.folders.get(|| eval::Folders::build(self))
-    }
-
     /// Children lists, built on first use after a change.
     fn tree(&self) -> std::sync::Arc<tree::Tree> {
         self.tree.get(|| tree::Tree::build(self))
     }
 
     fn upsert(&mut self, row: &EntryRow) {
-        self.folders.touch();
         self.tree.touch();
-        self.rank.touch();
+        let known = self.key.len();
+        let Some(slot) = self.store(row) else {
+            return;
+        };
+        self.link(slot, row.parent_local_id);
+        if slot == known {
+            self.adopt(slot);
+        }
+    }
+
+    /// Links every Entry to its parent; `parents` holds the parent's Local ID per slot.
+    fn link_all(&mut self, parents: &[i64]) {
+        self.parent = parents
+            .par_iter()
+            .enumerate()
+            .map(|(slot, &parent)| self.find_parent(slot, parent))
+            .collect();
+        for (slot, &parent) in parents.iter().enumerate() {
+            if self.parent[slot] == ORPHAN {
+                self.wait_for(slot, parent);
+            }
+        }
+    }
+
+    fn find_parent(&self, slot: usize, parent: i64) -> u32 {
+        if parent == 0 {
+            return TOP;
+        }
+        let (device, volume, _) = self.key[slot];
+        self.slot_of
+            .get(&(device, volume, parent))
+            .copied()
+            .unwrap_or(ORPHAN)
+    }
+
+    fn link(&mut self, slot: usize, parent: i64) {
+        self.parent[slot] = self.find_parent(slot, parent);
+        if self.parent[slot] == ORPHAN {
+            self.wait_for(slot, parent);
+        } else if let Ok(s) = u32::try_from(slot) {
+            self.orphans.remove(&s);
+        }
+    }
+
+    fn wait_for(&mut self, slot: usize, parent: i64) {
+        let (device, volume, _) = self.key[slot];
+        let key = (device, volume, parent);
+        if let Ok(s) = u32::try_from(slot)
+            && self.orphans.insert(s, key) != Some(key)
+        {
+            self.awaited.entry(key).or_default().push(s);
+        }
+    }
+
+    /// Links the Entries that were waiting for the new Entry at `slot`.
+    fn adopt(&mut self, slot: usize) {
+        let key = self.key[slot];
+        for child in self.awaited.remove(&key).unwrap_or_default() {
+            // It may have moved elsewhere since.
+            if self.orphans.get(&child) == Some(&key)
+                && let Ok(s) = u32::try_from(slot)
+            {
+                self.orphans.remove(&child);
+                self.parent[child as usize] = s;
+            }
+        }
+    }
+
+    /// The slot of the folder `slot` is in; `None` at the top or when it isn't indexed.
+    fn parent_slot(&self, slot: usize) -> Option<usize> {
+        let p = self.parent[slot];
+        (p < ORPHAN).then_some(p as usize)
+    }
+
+    /// Stores everything but the parent, in a new slot for a new Entry. Returns the slot.
+    fn store(&mut self, row: &EntryRow) -> Option<usize> {
         let key = (row.device.0, row.volume_id, row.local_id);
         let Some(name) = self.names.intern(&row.name, row.name_encoding) else {
-            return; // more than u32::MAX distinct Names: refuse rather than corrupt
+            return None; // more than u32::MAX distinct Names: refuse rather than corrupt
         };
         let slot = if let Some(&s) = self.slot_of.get(&key) {
             s as usize
         } else {
-            let Ok(s) = u32::try_from(self.key.len()) else {
-                return;
-            };
+            let s = u32::try_from(self.key.len()).ok().filter(|&s| s < ORPHAN)?;
             self.slot_of.insert(key, s);
             let next = u32::try_from(self.vols.len()).unwrap_or(u32::MAX);
             let v = *self.vol_of.entry((key.0, key.1)).or_insert(next);
@@ -544,7 +656,7 @@ impl Engine {
             }
             self.vol.push(v);
             self.key.push(key);
-            self.parent.push(0);
+            self.parent.push(ORPHAN);
             self.name.push(0);
             self.kind.push(0);
             self.size.push(NONE);
@@ -552,12 +664,12 @@ impl Engine {
             self.alive.push(false);
             s as usize
         };
-        self.parent[slot] = row.parent_local_id;
         self.name[slot] = name;
         self.kind[slot] = row.kind;
         self.size[slot] = row.size.unwrap_or(NONE);
         self.mtime[slot] = row.mtime_ns.unwrap_or(NONE);
         self.alive[slot] = true;
+        Some(slot)
     }
 
     /// Gives back the spare room growing left behind (up to half of each per-slot list).
@@ -575,7 +687,6 @@ impl Engine {
     }
 
     fn remove(&mut self, key: Key) {
-        self.folders.touch();
         self.tree.touch();
         if let Some(&s) = self.slot_of.get(&key) {
             self.alive[s as usize] = false;
@@ -595,7 +706,7 @@ impl Engine {
                 .unwrap_or(0)
         });
         let mut parsed = query::parse(&self.volume_paths_to_mounts(&q.text), now)?;
-        let memo = memo::compile(&mut parsed.root, &self.names);
+        let memo = memo::compile(&mut parsed.root, self);
         // The caller's Devices, minus Volumes hidden from search.
         // Per Volume, once per Query: searchable by the caller (its Devices, not hidden).
         let allowed: Vec<bool> = self
@@ -613,27 +724,31 @@ impl Engine {
                 .copied()
                 .unwrap_or(false)
         };
-        let folders = eval::costly(&parsed.root).then(|| self.folder_paths());
         let tree = eval::needs_tree(&parsed.root).then(|| self.tree());
-        let mut hits: Vec<usize> = (0..self.key.len())
+        let late = std::sync::atomic::AtomicBool::new(false);
+        let mut hits: Vec<usize> = (0..self.key.len().div_ceil(STEP))
             .into_par_iter()
-            .filter(|&s| {
-                self.alive[s]
-                    && owned(s)
-                    && eval::eval(
-                        &parsed.root,
-                        &mut eval::Entry::new(
-                            self,
-                            Some(&memo),
-                            folders.as_deref(),
-                            tree.as_deref(),
-                            s,
-                        ),
-                    )
+            .flat_map_iter(|step| {
+                let from = step * STEP;
+                let mut to = (from + STEP).min(self.key.len());
+                if q.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    late.store(true, std::sync::atomic::Ordering::Relaxed);
+                    to = from;
+                }
+                let (parsed, memo, tree) = (&parsed, &memo, tree.as_deref());
+                (from..to).filter(move |&s| {
+                    self.alive[s]
+                        && owned(s)
+                        && eval::eval(&parsed.root, &mut eval::Entry::new(self, memo, tree, s))
+                })
             })
             .collect();
-        let rank = matches!(q.sort, Sort::Name)
-            .then(|| self.rank.get(|| rank::NameRank::build(&self.names)));
+        let rank = matches!(q.sort, Sort::Name).then(|| {
+            self.rank.get_unless(
+                |r| r.len() + RANK_LAG < self.names.len(),
+                || rank::NameRank::build(&self.names),
+            )
+        });
         let cmp = |a: &usize, b: &usize| {
             let o = match (q.sort, &rank) {
                 (Sort::Name, Some(r)) => r.cmp(&self.names, self.name[*a], self.name[*b]),
@@ -688,6 +803,7 @@ impl Engine {
             total,
             matched,
             indexed,
+            partial: late.into_inner(),
             hits: hits
                 .into_iter()
                 .skip(q.offset)
@@ -715,36 +831,29 @@ impl Engine {
     /// number of parents.
     pub(crate) fn parent_path(&self, slot: usize) -> (String, char, usize) {
         let (device, volume, _) = self.key[slot];
-        let mount = self
-            .mounts
-            .get(&(device, volume))
-            .map_or("", String::as_str);
-        let sep = if mount.contains('\\') || mount.ends_with(':') {
-            '\\'
-        } else {
-            '/'
-        };
+        let mount = paths::Mount::new(
+            self.mounts
+                .get(&(device, volume))
+                .map_or("", String::as_str),
+        );
+        let sep = mount.sep;
         let mut parts = Vec::new();
-        let mut parent = self.parent[slot];
-        while parent != 0 && parts.len() < MAX_DEPTH {
-            let Some(&p) = self.slot_of.get(&(device, volume, parent)) else {
-                break;
-            };
-            parts.push(self.names.display(self.name[p as usize]));
-            parent = self.parent[p as usize];
+        let mut at = self.parent_slot(slot);
+        while let Some(p) = at.filter(|_| parts.len() < MAX_DEPTH) {
+            parts.push(self.names.display(self.name[p]));
+            at = self.parent_slot(p);
         }
         parts.reverse();
         // An Index Root of `/` is a folder whose Name is the separator itself; it adds nothing to
         // the path (else `/usr` would show as `///usr`), and alone it is the path `/`.
-        let root_only = |p: &str| !p.is_empty() && p.trim_matches(['/', '\\']).is_empty();
-        let parts: Vec<&str> = parts.into_iter().filter(|p| !root_only(p)).collect();
-        let mut path = mount.trim_end_matches(['/', '\\']).to_owned();
+        parts.retain(|p| !paths::root_only(p));
+        let mut path = mount.text.to_owned();
         let depth = path.split(['/', '\\']).filter(|c| !c.is_empty()).count() + parts.len();
         for p in parts {
             path.push(sep);
             path.push_str(p);
         }
-        if path.is_empty() && root_only(mount) {
+        if path.is_empty() && mount.bare {
             path.push(sep);
         }
         (path, sep, depth)
