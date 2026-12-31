@@ -16,7 +16,7 @@ type NameTest = Box<dyn Fn(&str, &str) -> bool + Sync>;
 
 /// Path tests prepared per Query. Each keeps a few bits per Entry, so a Query with more of them
 /// gets the rest evaluated on path text: slow, but it can't exhaust the memory.
-const MAX_PATH_TESTS: usize = 32;
+const MAX_PATH_TESTS: usize = 8;
 
 /// One bitset per memoized test, indexed by Name id, and the prepared path tests.
 #[derive(Default)]

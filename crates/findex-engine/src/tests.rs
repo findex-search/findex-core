@@ -445,7 +445,7 @@ fn next(seed: &mut u64) -> usize {
 #[test]
 fn path_tests_agree_with_the_path_text() -> Result<(), CatalogError> {
     let mut cat = Catalog::open_in_memory()?;
-    let mounts = ["C:\\", "/", "/mnt/ab", "\\\\nas\\a"];
+    let mounts = ["C:\\", "/", "/mnt/ab", "\\\\nas\\a", ""];
     let words = ["a", "ab", "B", "ba.b", "aa", "\u{e9}a"];
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     for (i, mount) in mounts.iter().enumerate() {
@@ -474,7 +474,7 @@ fn path_tests_agree_with_the_path_text() -> Result<(), CatalogError> {
         .map(|s| {
             let (parent, sep, _) = e.parent_path(s);
             let name = e.names.display(e.name[s]);
-            let full = if parent.ends_with(sep) {
+            let full = if parent.is_empty() || parent.ends_with(sep) {
                 format!("{parent}{name}")
             } else {
                 format!("{parent}{sep}{name}")
@@ -507,16 +507,13 @@ fn path_tests_agree_with_the_path_text() -> Result<(), CatalogError> {
                     fold(path).contains(&n),
                     "{n:?} in {path:?}"
                 );
-                // The Mount Point `/` alone is shown with its separator.
-                if dir != "/" {
-                    assert_eq!(
-                        parent.matches(&e, s),
-                        fold(dir).contains(&n),
-                        "{n:?} in {dir:?}"
-                    );
-                    let want = n.trim_end_matches(['/', '\\']);
-                    assert_eq!(is.matches(&e, s), fold(dir) == want, "{n:?} is {dir:?}");
-                }
+                let has = fold(dir).contains(&n);
+                assert_eq!(parent.matches(&e, s), has, "{n:?} in {dir:?}");
+                // `parent:` ignores trailing separators, the Mount Point `/` included.
+                let want = n.trim_end_matches(['/', '\\']);
+                let same =
+                    fold(dir).trim_end_matches('/') == want && !(want.is_empty() && dir.is_empty());
+                assert_eq!(is.matches(&e, s), same, "{n:?} is {dir:?}");
             }
         }
     }
@@ -535,9 +532,11 @@ fn entries_find_a_parent_that_comes_later_or_moves() -> Result<(), CatalogError>
     cat.apply_batch(pc, &batch(1, vec![rec(9, 5, "f.txt", EntryKind::File, 1)]))?;
     e.sync(&cat)?;
     assert_eq!(path(&e), "C:");
+    assert_eq!(e.awaited.len(), 1);
     // It moves on while still waiting: the first parent no longer counts.
     cat.apply_batch(pc, &batch(2, vec![rec(9, 6, "f.txt", EntryKind::File, 1)]))?;
     e.sync(&cat)?;
+    assert_eq!(e.awaited.len(), 1, "no longer waits for the first");
     cat.apply_batch(pc, &batch(3, vec![rec(5, 0, "old", EntryKind::Folder, 0)]))?;
     e.sync(&cat)?;
     assert_eq!(path(&e), "C:");

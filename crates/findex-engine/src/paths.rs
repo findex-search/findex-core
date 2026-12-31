@@ -80,7 +80,12 @@ impl PathNeedle {
     pub(crate) fn new(engine: &Engine, needle: &str, case: bool) -> Self {
         let mut tops = Self::new_tops(engine, case);
         for t in &mut tops {
-            t.hit = t.text.contains(needle);
+            // The Mount Point `/` alone is shown with its separator.
+            t.hit = if t.bare {
+                needle.chars().eq([t.sep])
+            } else {
+                t.text.contains(needle)
+            };
         }
         let split = |sep: char| {
             tops.iter().any(|t| t.sep == sep).then(|| {
@@ -125,15 +130,18 @@ impl PathNeedle {
         }
     }
 
+    fn split(&self, top: &Top) -> Option<&Split> {
+        if top.sep == '\\' {
+            self.backslash.as_ref()
+        } else {
+            self.slash.as_ref()
+        }
+    }
+
     /// Whether the needle ends inside the Name of `slot`.
     fn ends_in(&self, engine: &Engine, slot: usize) -> bool {
         let top = &self.tops[engine.vol[slot] as usize];
-        let split = if top.sep == '\\' {
-            &self.backslash
-        } else {
-            &self.slash
-        };
-        let Some(split) = split else {
+        let Some(split) = self.split(top) else {
             return false;
         };
         let id = engine.name[slot] as usize;
@@ -159,6 +167,15 @@ impl PathNeedle {
 
     /// Whether the full path of `slot`, its Name included, contains the needle.
     pub(crate) fn full_path(&self, engine: &Engine, slot: usize) -> bool {
+        let top = &self.tops[engine.vol[slot] as usize];
+        // Without a Mount Point, an Entry at the top is shown as its bare Name.
+        if top.text.is_empty()
+            && !top.bare
+            && engine.parent_slot(slot).is_none()
+            && self.split(top).is_some_and(|s| s.head.is_some())
+        {
+            return false;
+        }
         self.ends_in(engine, slot) || self.parent_path(engine, slot)
     }
 

@@ -399,7 +399,9 @@ impl Engine {
         let mut parents: Vec<i64> = Vec::new();
         catalog.for_each_entry(|row| {
             if let Some(slot) = e.store(&row) {
-                parents.resize(slot + 1, 0);
+                if parents.len() <= slot {
+                    parents.resize(slot + 1, 0);
+                }
                 parents[slot] = row.parent_local_id;
             }
         })?;
@@ -603,18 +605,36 @@ impl Engine {
         self.parent[slot] = self.find_parent(slot, parent);
         if self.parent[slot] == ORPHAN {
             self.wait_for(slot, parent);
-        } else if let Ok(s) = u32::try_from(slot) {
-            self.orphans.remove(&s);
+        } else if let Ok(s) = u32::try_from(slot)
+            && let Some(old) = self.orphans.remove(&s)
+        {
+            self.stop_waiting(s, old);
         }
     }
 
     fn wait_for(&mut self, slot: usize, parent: i64) {
         let (device, volume, _) = self.key[slot];
         let key = (device, volume, parent);
-        if let Ok(s) = u32::try_from(slot)
-            && self.orphans.insert(s, key) != Some(key)
-        {
-            self.awaited.entry(key).or_default().push(s);
+        let Ok(s) = u32::try_from(slot) else {
+            return;
+        };
+        let old = self.orphans.insert(s, key);
+        if old == Some(key) {
+            return;
+        }
+        if let Some(old) = old {
+            self.stop_waiting(s, old);
+        }
+        self.awaited.entry(key).or_default().push(s);
+    }
+
+    /// Takes the Entry at `slot` off the list of those waiting for `parent`.
+    fn stop_waiting(&mut self, slot: u32, parent: Key) {
+        if let Some(waiting) = self.awaited.get_mut(&parent) {
+            waiting.retain(|&s| s != slot);
+            if waiting.is_empty() {
+                self.awaited.remove(&parent);
+            }
         }
     }
 
@@ -622,10 +642,7 @@ impl Engine {
     fn adopt(&mut self, slot: usize) {
         let key = self.key[slot];
         for child in self.awaited.remove(&key).unwrap_or_default() {
-            // It may have moved elsewhere since.
-            if self.orphans.get(&child) == Some(&key)
-                && let Ok(s) = u32::try_from(slot)
-            {
+            if let Ok(s) = u32::try_from(slot) {
                 self.orphans.remove(&child);
                 self.parent[child as usize] = s;
             }
