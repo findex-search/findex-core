@@ -583,3 +583,34 @@ fn a_passed_deadline_gives_a_partial_result() -> Result<(), CatalogError> {
     assert!(!e.search(&query("a")).expect("valid query").partial);
     Ok(())
 }
+
+#[test]
+fn the_engine_follows_a_trimmed_and_rebuilt_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("findex-trim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catalog.db");
+    let mut cat = Catalog::open(&path)?;
+    let pc = device(&cat, "alex", "pc", b"k1", "C:\\")?;
+    cat.apply_batch(pc, &batch(1, vec![rec(1, 0, "one", EntryKind::File, 1)]))?;
+    let found = |e: &Engine, q: &str| e.search(&query(q)).expect("valid query").total;
+    let mut e = Engine::load(&cat)?;
+    assert_eq!(cat.trim_change_log(e.last_seq(), 100)?, 1);
+    cat.apply_batch(pc, &batch(2, vec![rec(2, 0, "two", EntryKind::File, 1)]))?;
+    assert_eq!(e.sync(&cat)?, 1);
+    assert_eq!((found(&e, "one"), found(&e, "two")), (1, 1));
+    drop(cat);
+    Catalog::rebuild(&path)?;
+    let mut cat = Catalog::open(&path)?;
+    let mut e = Engine::load(&cat)?;
+    assert_eq!((found(&e, "one"), found(&e, "two")), (1, 1));
+    let again = vec![
+        rec(1, 0, "one", EntryKind::File, 1),
+        rec(3, 0, "three", EntryKind::File, 1),
+    ];
+    cat.apply_batch(pc, &batch(3, again))?;
+    assert_eq!(e.sync(&cat)?, 1, "the unchanged one isn't sent again");
+    assert_eq!(found(&e, "three"), 1);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

@@ -673,7 +673,26 @@ fn a_rebuild_keeps_everything_but_the_change_log() -> Result<(), Box<dyn std::er
     assert!(Catalog::rebuild(&path).is_err(), "it is open");
     assert!(!dir.join("catalog.db.new").exists() && !dir.join("catalog.db.old").exists());
     drop(cat);
-    let r = Catalog::rebuild(&path)?;
+    std::fs::write(dir.join("catalog.db.new"), "x")?;
+    assert!(Catalog::rebuild(&path).is_err(), "an unfinished copy");
+    std::fs::remove_file(dir.join("catalog.db.new"))?;
+    // Until the new file is in place, nothing can read or write the old one.
+    let mut locked = false;
+    let r = crate::rebuild::rebuild(&path, || {
+        let read = || -> rusqlite::Result<i64> {
+            let other = rusqlite::Connection::open(&path)?;
+            other.busy_timeout(std::time::Duration::ZERO)?;
+            other.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+        };
+        locked = matches!(
+            read().map_err(|e| e.sqlite_error_code()),
+            Err(Some(rusqlite::ErrorCode::DatabaseBusy))
+        );
+    })?;
+    assert!(locked);
+    for left in ["catalog.db-wal", "catalog.db-journal", "catalog.db.new"] {
+        assert!(!dir.join(left).exists(), "{left}");
+    }
     assert!(r.rows.contains(&("entries".into(), 5)) && r.old.exists());
     let mut cat = Catalog::open(&path)?;
     assert_eq!(dump(&cat)?, before);
