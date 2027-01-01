@@ -596,6 +596,109 @@ fn the_wal_is_emptied_unless_something_reads() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn unchanged_entries_are_seen_but_not_logged() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    let before = cat.last_change_seq()?;
+    cat.reconcile_begin(dev, VOL, 7)?;
+    cat.apply_batch(dev, &batch(2, tree()))?;
+    assert_eq!(cat.last_change_seq()?, before, "nothing changed");
+    // They count as seen: a complete Reconcile deletes none of them.
+    let out = cat.reconcile_end(dev, VOL, 7, true)?;
+    assert!(matches!(out, ReconcileOutcome::Completed { deleted: 0 }));
+    assert_eq!(cat.entry_count(dev)?, 5);
+    // A missing value is a value: NULL and a size differ, in both directions.
+    let with_size = |size| {
+        let mut all = tree();
+        if let Some(change::Kind::Upsert(r)) = &mut all[0].kind {
+            r.attributes = Some(Attributes {
+                size,
+                ..Attributes::default()
+            });
+        }
+        all
+    };
+    cat.apply_batch(dev, &batch(3, with_size(None)))?;
+    let none = cat.last_change_seq()?;
+    cat.apply_batch(dev, &batch(4, with_size(Some(77))))?;
+    assert_eq!(cat.last_change_seq()?, none + 1);
+    cat.apply_batch(dev, &batch(5, with_size(Some(77))))?;
+    assert_eq!(cat.last_change_seq()?, none + 1);
+    cat.apply_batch(dev, &batch(6, with_size(None)))?;
+    assert_eq!(cat.last_change_seq()?, none + 2);
+    Ok(())
+}
+
+#[test]
+fn the_change_log_is_trimmed_up_to_what_was_applied() -> Result<(), CatalogError> {
+    let (mut cat, dev) = setup()?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    assert_eq!(cat.trim_change_log(3, 2)?, 2);
+    assert_eq!(cat.trim_change_log(3, 2)?, 1);
+    assert_eq!(cat.trim_change_log(3, 2)?, 0);
+    let left: Vec<i64> = cat.changes_since(0, 100)?.iter().map(|c| c.seq).collect();
+    assert_eq!(left, [4, 5], "not applied yet");
+    assert_eq!(cat.trim_change_log(5, 100)?, 2);
+    assert_eq!(cat.last_change_seq()?, 5, "numbers go on");
+    cat.apply_batch(dev, &batch(2, vec![del(1)]))?;
+    assert_eq!(cat.changes_since(5, 100)?[0].seq, 6);
+    Ok(())
+}
+
+#[test]
+fn a_rebuild_keeps_everything_but_the_change_log() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("findex-rebuild-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catalog.db");
+    let mut cat = Catalog::open(&path)?;
+    let alex = cat.ensure_user("alex")?;
+    cat.set_user_pref(alex, "filters", "[1]")?;
+    let dev = cat.register_device(alex, "laptop", b"pubkey", 1)?;
+    cat.announce_volume(
+        dev,
+        &VolumeAnnounce {
+            volume_id: VOL,
+            properties: props(&[("partition.label", Kind::Text("0042".into()))]),
+            ..VolumeAnnounce::default()
+        },
+    )?;
+    cat.apply_batch(dev, &batch(1, tree()))?;
+    let dump = |cat: &Catalog| -> Result<String, CatalogError> {
+        let mut rows = Vec::new();
+        cat.for_each_entry(|r| rows.push(format!("{r:?}")))?;
+        Ok(format!("{rows:?} {:?}", cat.sources(None)?))
+    };
+    let before = dump(&cat)?;
+    assert!(Catalog::rebuild(&path).is_err(), "it is open");
+    assert!(!dir.join("catalog.db.new").exists() && !dir.join("catalog.db.old").exists());
+    drop(cat);
+    let r = Catalog::rebuild(&path)?;
+    assert!(r.rows.contains(&("entries".into(), 5)) && r.old.exists());
+    let mut cat = Catalog::open(&path)?;
+    assert_eq!(dump(&cat)?, before);
+    assert_eq!(cat.user_pref(alex, "filters")?.as_deref(), Some("[1]"));
+    assert_eq!(cat.changes_since(0, 10)?.len(), 0);
+    assert_eq!(cat.last_change_seq()?, 5);
+    cat.apply_batch(dev, &batch(2, vec![del(1)]))?;
+    assert_eq!(cat.changes_since(5, 10)?.len(), 5);
+    drop(cat);
+    assert!(
+        Catalog::rebuild(&path).is_err(),
+        "never overwrites the old file"
+    );
+    let schema = |p: &std::path::Path| -> rusqlite::Result<Vec<String>> {
+        rusqlite::Connection::open(p)?
+            .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    };
+    assert_eq!(schema(&path)?, schema(&r.old)?);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
 fn user_prefs_round_trip_per_user() -> Result<(), CatalogError> {
     let cat = Catalog::open_in_memory()?;
     let alex = cat.ensure_user("alex")?;

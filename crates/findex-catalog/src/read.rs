@@ -125,6 +125,20 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Deletes up to `limit` of the oldest Change Log records with `seq <= applied`. The Search
+    /// Engine is their only reader and loads all Entries at start, so a record it has applied is of
+    /// no use any more. Returns how many were deleted (fewer than `limit`: none are left).
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn trim_change_log(&self, applied: i64, limit: u32) -> Result<usize, CatalogError> {
+        Ok(self.conn.execute(
+            "DELETE FROM change_log WHERE seq IN
+               (SELECT seq FROM change_log WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
+            params![applied, limit],
+        )?)
+    }
+
     /// All Devices with their Owner and name.
     ///
     /// # Errors

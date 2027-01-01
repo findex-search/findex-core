@@ -412,6 +412,12 @@ impl Engine {
         Ok(e)
     }
 
+    /// The newest Change Log record applied: older ones are of no more use.
+    #[must_use]
+    pub fn last_seq(&self) -> i64 {
+        self.last_seq
+    }
+
     /// Applies Change Log records newer than the last one applied. Same as [`Engine::pending`]
     /// followed by [`Engine::apply`].
     ///

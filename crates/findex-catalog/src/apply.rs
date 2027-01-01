@@ -90,9 +90,7 @@ impl Catalog {
              WHERE device_id = ?1 AND volume_id = ?2",
             params![device.0, volume, batch.cursor, seq, crate::now_ns()],
         )?;
-        let last: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
-            r.get(0)
-        })?;
+        let last = crate::last_change(&tx)?;
         tx.commit()?;
         Ok(ApplyOutcome::Applied {
             last_change_seq: u64::try_from(last)
@@ -188,6 +186,43 @@ fn upsert(
     let name = e.name.as_ref().ok_or(CatalogError::Unknown("name"))?;
     let a = e.attributes.clone().unwrap_or_default();
     let size = a.size.map(|s| to_i64(s, "size")).transpose()?;
+    // A Reconcile sends every Entry, nearly all of them unchanged: those only need their epoch, and
+    // neither the Change Log nor the Search Engine has to hear of them.
+    let unchanged = tx
+        .prepare_cached(
+            "SELECT seen_epoch FROM entries
+             WHERE device_id = ?1 AND volume_id = ?2 AND local_id = ?3 AND parent_local_id = ?4
+               AND name = ?5 AND name_encoding = ?6 AND kind = ?7 AND size IS ?8
+               AND mtime_ns IS ?9 AND ctime_ns IS ?10 AND attributes IS ?11 AND mode IS ?12",
+        )?
+        .query_row(
+            params![
+                device.0,
+                volume,
+                local,
+                id_to_i64(e.parent_local_id),
+                name.bytes,
+                name.encoding,
+                e.kind,
+                size,
+                a.date_modified_ns,
+                a.date_created_ns,
+                a.windows_attributes,
+                a.mode,
+            ],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    if let Some(seen) = unchanged {
+        if seen != epoch {
+            tx.prepare_cached(
+                "UPDATE entries SET seen_epoch = ?4
+                 WHERE device_id = ?1 AND volume_id = ?2 AND local_id = ?3",
+            )?
+            .execute(params![device.0, volume, local, epoch])?;
+        }
+        return Ok(());
+    }
     tx.prepare_cached(
         "INSERT INTO entries(device_id, volume_id, local_id, parent_local_id, name, name_encoding,
                              kind, size, mtime_ns, ctime_ns, attributes, mode, seen_epoch)

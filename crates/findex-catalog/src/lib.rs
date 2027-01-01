@@ -11,6 +11,7 @@ mod devices;
 mod disks;
 mod properties;
 mod read;
+mod rebuild;
 mod schema;
 mod sources;
 
@@ -20,6 +21,7 @@ pub use devices::{Device, DeviceId, VolumeResume};
 pub use disks::SourceDisk;
 pub use properties::Properties;
 pub use read::{ChangeRow, DeviceInfo, EntryRow, MountPoint};
+pub use rebuild::Rebuilt;
 pub use sources::{SourceDevice, SourceVolume};
 
 use std::path::Path;
@@ -50,6 +52,12 @@ pub enum CatalogError {
     /// The change would leave the Server without an admin.
     #[error("the last admin can't lose the admin role")]
     LastAdmin,
+    /// The Catalog couldn't be rebuilt.
+    #[error("rebuilding the catalog: {0}")]
+    Rebuild(String),
+    /// A file couldn't be read, written or renamed.
+    #[error("catalog file: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Size the write-ahead log file is cut back to once it starts over.
@@ -125,18 +133,23 @@ impl Catalog {
         u64::try_from(n).map_err(|_| CatalogError::OutOfRange("entry count"))
     }
 
-    /// Highest Change Log sequence number (0 when empty).
+    /// The newest Change Log sequence number given out (0 when none), also when that record is
+    /// trimmed already.
     ///
     /// # Errors
     /// SQLite errors.
     pub fn last_change_seq(&self) -> Result<u64, CatalogError> {
-        let n: i64 =
-            self.conn
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
-                    r.get(0)
-                })?;
+        let n = last_change(&self.conn)?;
         u64::try_from(n).map_err(|_| CatalogError::OutOfRange("change seq"))
     }
+}
+
+pub(crate) fn last_change(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'change_log'), 0)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Stores a Local ID in SQLite's `i64` by reinterpreting its bits. Local IDs are opaque: NTFS file
